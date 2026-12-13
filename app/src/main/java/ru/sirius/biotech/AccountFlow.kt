@@ -7,6 +7,7 @@ import android.net.Uri
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.util.LruCache
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
@@ -27,6 +28,9 @@ import androidx.compose.material.icons.filled.MailOutline
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.pullToRefresh
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.*
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -35,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -43,7 +48,11 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.io.IOException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -60,6 +69,7 @@ import javax.crypto.spec.GCMParameterSpec
 
 private const val KEY_ALIAS = "sirius.account.session.v1"
 private const val SESSION_PREFS = "sirius_secure_session"
+private const val CONNECTION_ERROR = "Не удалось связаться с сервером. Потяните экран вниз, чтобы повторить."
 private val accountCategories = listOf(
     "Сотрудник научно-образовательной организации", "Студент",
     "Сотрудник коммерческой организации или НКО", "Спикер", "Партнёр", "Организатор"
@@ -104,21 +114,29 @@ private object SessionStore {
             generateKey()
         }
     }
-    fun save(context: Context, token: String) {
+    suspend fun save(context: Context, account: AccountSession) = withContext(Dispatchers.IO) {
+        val profile = JSONObject()
+            .put("fullName", account.fullName).put("organization", account.organization)
+            .put("positionStatus", account.positionStatus).put("category", account.category)
+            .put("interests", JSONArray(account.interests)).put("about", account.about).put("phone", account.phone)
+        val user = JSONObject().put("id", account.id).put("email", account.email)
+            .put("profileComplete", account.profileComplete).put("profile", profile)
+        val payload = JSONObject().put("token", account.token).put("user", user)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key()) }
-        val encrypted = cipher.iv + cipher.doFinal(token.toByteArray(Charsets.UTF_8))
+        val encrypted = cipher.iv + cipher.doFinal(payload.toString().toByteArray(Charsets.UTF_8))
         context.getSharedPreferences(SESSION_PREFS, Context.MODE_PRIVATE).edit()
             .putString("token", Base64.encodeToString(encrypted, Base64.NO_WRAP)).apply()
     }
-    fun read(context: Context): String? = runCatching {
+    fun read(context: Context): JSONObject? = runCatching {
         val packed = context.getSharedPreferences(SESSION_PREFS, Context.MODE_PRIVATE).getString("token", null) ?: return null
         val bytes = Base64.decode(packed, Base64.NO_WRAP)
         val iv = bytes.copyOfRange(0, 12)
         val cipherText = bytes.copyOfRange(12, bytes.size)
-        Cipher.getInstance("AES/GCM/NoPadding").run {
+        val payload = Cipher.getInstance("AES/GCM/NoPadding").run {
             init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, iv))
             String(doFinal(cipherText), Charsets.UTF_8)
         }
+        if (payload.startsWith("{")) JSONObject(payload) else JSONObject().put("token", payload)
     }.getOrNull()
     fun clear(context: Context) { context.getSharedPreferences(SESSION_PREFS, Context.MODE_PRIVATE).edit().clear().apply() }
 }
@@ -134,6 +152,7 @@ internal object AccountApi {
             requestMethod = method
             connectTimeout = 8_000
             readTimeout = responseTimeout
+            instanceFollowRedirects = false
             setRequestProperty("Accept", "application/json")
             if (token != null) setRequestProperty("Authorization", "Bearer $token")
             if (body != null) { doOutput = true; setRequestProperty("Content-Type", "application/json; charset=utf-8") }
@@ -141,6 +160,7 @@ internal object AccountApi {
         try {
             if (body != null) connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val status = connection.responseCode
+            if (status in 300..399) throw ApiException(status, "Ошибка сервера ($status).")
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
             val result = if (text.isBlank()) JSONObject() else JSONObject(text)
@@ -152,11 +172,11 @@ internal object AccountApi {
         } finally { connection.disconnect() }
     }
 
-    private fun sessionFrom(response: JSONObject): AccountSession {
+    private suspend fun sessionFrom(response: JSONObject): AccountSession = withContext(Dispatchers.Default) {
         val user = response.optJSONObject("user") ?: JSONObject()
         val profile = user.optJSONObject("profile")
         val token = response.optString("token")
-        return AccountSession(
+        AccountSession(
             id = user.optString("id"), email = user.optString("email"), token = token,
             fullName = profile?.optString("fullName").orEmpty(), organization = profile?.optString("organization").orEmpty(),
             positionStatus = profile?.optString("positionStatus").orEmpty(), category = profile?.optString("category").orEmpty(),
@@ -176,10 +196,72 @@ internal object AccountApi {
         )
     )
     suspend fun restore(context: Context): AccountSession? {
-        val token = SessionStore.read(context) ?: return null
-        return try { sessionFrom(request("api/v1/users/me", token = token).put("token", token)) }
-        catch (error: ApiException) { if (error.status == 401) { SessionStore.clear(context); null } else throw error }
+        val saved = withContext(Dispatchers.IO) { SessionStore.read(context) } ?: return null
+        val token = saved.getString("token")
+        val cached = sessionFrom(saved).takeIf { it.profileComplete && it.id.isNotBlank() }
+        return try {
+            sessionFrom(request("api/v1/users/me", token = token).put("token", token))
+                .also { if (it.id.isNotBlank()) SessionStore.save(context, it) }
+        } catch (error: ApiException) {
+            when {
+                error.status == 401 -> { SessionStore.clear(context); null }
+                error.status >= 500 && cached != null -> cached
+                else -> throw error
+            }
+        } catch (error: IOException) {
+            cached ?: throw error
+        }
     }
+
+    suspend fun chatMessages(token: String, after: Long): ChatPage = withContext(Dispatchers.Default) {
+        val result = request("api/v1/chats/messages?after=$after", token = token)
+        val rows = result.getJSONArray("messages")
+        ChatPage(List(rows.length()) { ChatMessage.fromJson(rows.getJSONObject(it)) }, result.getBoolean("hasMore"))
+    }
+
+    suspend fun sendChatMessage(token: String, peerId: String, text: String, clientId: String): ChatMessage {
+        val body = JSONObject().put("text", text).put("clientId", clientId)
+        return ChatMessage.fromJson(request("api/v1/chats/$peerId/messages", "POST", body, token).getJSONObject("message"))
+    }
+
+    suspend fun meetings(token: String): List<Meeting> = withContext(Dispatchers.Default) {
+        val rows = request("api/v1/meetings", token = token).getJSONArray("meetings")
+        List(rows.length()) { Meeting.fromJson(rows.getJSONObject(it)) }
+    }
+
+    suspend fun meetingAvailability(token: String, peerId: String): MeetingAvailability = withContext(Dispatchers.Default) {
+        val result = request("api/v1/meetings/availability?peerId=$peerId", token = token)
+        val rows = result.getJSONArray("slots")
+        val slots = List(rows.length()) { index ->
+            val row = rows.getJSONObject(index)
+            val tables = row.getJSONArray("tables")
+            MeetingSlot(row.getString("startsAt"), List(tables.length()) { tables.getString(it) })
+        }
+        MeetingAvailability(slots, result.getInt("durationMinutes"))
+    }
+
+    suspend fun createMeeting(
+        token: String,
+        peerId: String,
+        slot: MeetingSlot,
+        tableId: String,
+        topic: String,
+        clientId: String,
+    ): Meeting {
+        val body = JSONObject().put("peerId", peerId).put("startsAt", slot.startsAt).put("tableId", tableId)
+            .put("topic", topic).put("clientId", clientId)
+        return Meeting.fromJson(request("api/v1/meetings", "POST", body, token).getJSONObject("meeting"))
+    }
+
+    suspend fun changeMeeting(token: String, id: Long, action: MeetingAction): Meeting =
+        Meeting.fromJson(request("api/v1/meetings/$id/${action.endpoint}", "POST", token = token).getJSONObject("meeting"))
+
+    suspend fun checkConnection() {
+        if (!request("health").optBoolean("ok")) {
+            throw IOException("Server health check failed")
+        }
+    }
+
     suspend fun register(email: String, password: String): CodeResponse {
         val result = request("api/v1/auth/register", "POST", JSONObject().put("email", email).put("password", password))
         return CodeResponse(result.optString("message"), result.optString("debugCode").takeIf(String::isNotBlank))
@@ -197,24 +279,45 @@ internal object AccountApi {
     suspend fun confirmReset(email: String, code: String, newPassword: String) {
         request("api/v1/auth/reset/confirm", "POST", JSONObject().put("email", email).put("code", code).put("newPassword", newPassword))
     }
-    suspend fun participants(token: String): List<Person> {
-        val rows = request("api/v1/participants", token = token).optJSONArray("participants") ?: return emptyList()
+    suspend fun participantAvatar(token: String, id: String): ByteArray = withContext(Dispatchers.IO) {
+        val connection = URL("${baseUrl}api/v1/participants/$id/avatar").openConnection() as HttpURLConnection
+        try {
+            connection.connectTimeout = 8_000
+            connection.readTimeout = 8_000
+            connection.instanceFollowRedirects = false
+            connection.setRequestProperty("Authorization", "Bearer $token")
+            val status = connection.responseCode
+            if (status !in 200..299) throw IOException("Server returned HTTP $status")
+            connection.inputStream.use { it.readBytes() }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    suspend fun participants(token: String): List<Person> = withContext(Dispatchers.Default) {
+        val rows = request("api/v1/participants?avatars=lazy", token = token).optJSONArray("participants")
+            ?: return@withContext emptyList()
         val colors = listOf(Color(0xFFDDEEE8), Color(0xFFE8E4F5), Color(0xFFF7E8D5), Color(0xFFDCE9F5))
-        return (0 until rows.length()).mapNotNull { index ->
+        val whitespace = Regex("\\s+")
+        val participantId = Regex("[a-f0-9]{32}")
+        (0 until rows.length()).mapNotNull { index ->
             val row = rows.optJSONObject(index) ?: return@mapNotNull null
             val name = row.optString("fullName").trim()
             if (name.isBlank()) return@mapNotNull null
             val interests = row.optJSONArray("interests")?.let { array -> (0 until array.length()).map { array.optString(it) }.filter(String::isNotBlank) }.orEmpty()
-            val avatar = row.optString("avatarBase64").takeIf(String::isNotBlank)?.let { runCatching { Base64.decode(it, Base64.DEFAULT) }.getOrNull() }
-            val initials = name.split(Regex("\\s+")).mapNotNull { it.firstOrNull()?.toString() }.take(2).joinToString("")
+            val avatar = row.takeUnless { it.isNull("avatarBase64") }?.optString("avatarBase64")
+                ?.takeIf(String::isNotBlank)?.let { runCatching { Base64.decode(it, Base64.DEFAULT) }.getOrNull() }
+            val initials = name.split(whitespace).mapNotNull { it.firstOrNull()?.toString() }.take(2).joinToString("")
+            val id = row.optString("id").ifBlank { "row-$index" }
             Person(name, row.optString("positionStatus"), row.optString("organization"), row.optString("category"), initials,
-                colors[index % colors.size], interests, row.optString("about"), avatar)
+                colors[index % colors.size], interests, row.optString("about"), avatar, id,
+                hasRemoteAvatar = row.optBoolean("hasAvatar") && participantId.matches(id))
         }
     }
-    suspend fun news(token: String, forceRefresh: Boolean = false): List<Post> {
+    suspend fun news(token: String, forceRefresh: Boolean = false): List<Post> = withContext(Dispatchers.Default) {
         val suffix = if (forceRefresh) "?refresh=1" else ""
         val rows = request("api/v1/news$suffix", token = token, responseTimeout = 22_000).getJSONArray("posts")
-        return (0 until rows.length()).mapNotNull { index ->
+        (0 until rows.length()).mapNotNull { index ->
             val row = rows.optJSONObject(index) ?: return@mapNotNull null
             val title = row.optString("title").trim()
             if (title.isBlank()) return@mapNotNull null
@@ -224,15 +327,15 @@ internal object AccountApi {
                 author = "Команда саммита", initials = "С", org = "Sirius.Biotech",
                 time = dateTime.ifBlank { "Новость" }, title = title, body = row.optString("description"),
                 tags = row.optString("room").trim().takeIf(String::isNotBlank)?.let { listOf("Зал $it") }.orEmpty(),
-                color = if (index % 2 == 0) Mint else Color(0xFFE7EEF7), url = row.optString("url")
+                color = if (index % 2 == 0) Mint else Color(0xFFE7EEF7)
             )
         }
     }
 
-    suspend fun program(token: String, forceRefresh: Boolean = false): List<ProgramSession> {
+    suspend fun program(token: String, forceRefresh: Boolean = false): List<ProgramSession> = withContext(Dispatchers.Default) {
         val suffix = if (forceRefresh) "?refresh=1" else ""
         val rows = request("api/v1/program$suffix", token = token, responseTimeout = 22_000).getJSONArray("sessions")
-        return (0 until rows.length()).mapNotNull { index ->
+        (0 until rows.length()).mapNotNull { index ->
             val row = rows.optJSONObject(index) ?: return@mapNotNull null
             val date = runCatching { LocalDate.parse(row.optString("date")) }.getOrNull() ?: return@mapNotNull null
             val title = row.optString("title").trim()
@@ -252,12 +355,12 @@ internal object AccountApi {
             compareBy<ProgramSession> { it.date }.thenBy { it.startTime.ifBlank { "99:99" } }.thenBy { it.title }
         )
     }
-    suspend fun saveProfile(account: AccountSession, fullName: String, organization: String, position: String, category: String, interests: List<String>, about: String, phone: String, avatarBytes: ByteArray?): AccountSession {
+    suspend fun saveProfile(account: AccountSession, fullName: String, organization: String, position: String, category: String, interests: List<String>, about: String, phone: String, avatarBytes: ByteArray?): AccountSession = withContext(Dispatchers.Default) {
         val body = JSONObject().put("fullName", fullName).put("organization", organization).put("positionStatus", position)
             .put("category", category).put("interests", JSONArray(interests)).put("about", about).put("phone", phone)
             .put("avatarBase64", avatarBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) } ?: JSONObject.NULL)
             .put("avatarMimeType", "image/jpeg")
-        return sessionFrom(request("api/v1/users/me/profile", "PUT", body, account.token).put("token", account.token))
+        sessionFrom(request("api/v1/users/me/profile", "PUT", body, account.token).put("token", account.token))
     }
     suspend fun logout(token: String) { request("api/v1/auth/logout", "POST", JSONObject(), token) }
     suspend fun deleteAccount(token: String) { request("api/v1/users/me/delete", "POST", JSONObject(), token) }
@@ -265,8 +368,9 @@ internal object AccountApi {
 
 private fun compressAvatar(context: Context, uri: Uri): ByteArray {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    val input = context.contentResolver.openInputStream(uri)
         ?: throw IllegalArgumentException("Не удалось открыть выбранное фото.")
+    input.use { BitmapFactory.decodeStream(it, null, bounds) }
     var sample = 1
     while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 1024) sample *= 2
     val options = BitmapFactory.Options().apply { inSampleSize = sample }
@@ -287,9 +391,49 @@ private fun compressAvatar(context: Context, uri: Uri): ByteArray {
     return output.toByteArray()
 }
 
+private class AvatarLoader(private val token: String) {
+    private val slots = Semaphore(4)
+    private val cache = object : LruCache<Pair<Any, Int>, Bitmap>(8 * 1024 * 1024) {
+        override fun sizeOf(key: Pair<Any, Int>, value: Bitmap) = value.allocationByteCount
+    }
+
+    fun cached(source: Any, pixels: Int) = cache.get(source to pixels)
+
+    suspend fun load(source: Any, pixels: Int): Bitmap? = slots.withPermit {
+        cached(source, pixels)?.let { return@withPermit it }
+        val bytes = when (source) {
+            is ByteArray -> source
+            is String -> try { AccountApi.participantAvatar(token, source) } catch (_: IOException) { return@withPermit null }
+            else -> return@withPermit null
+        }
+        withContext(Dispatchers.Default) {
+            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true; inSampleSize = 1 }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+            options.inJustDecodeBounds = false
+            while (minOf(options.outWidth, options.outHeight) / 2 / options.inSampleSize >= pixels ||
+                maxOf(options.outWidth, options.outHeight) / options.inSampleSize > 1024) {
+                options.inSampleSize *= 2
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.also {
+                it.prepareToDraw()
+                cache.put(source to pixels, it)
+            }
+        }
+    }
+}
+
+private val LocalAvatarLoader = staticCompositionLocalOf<AvatarLoader> { error("Missing session") }
+
 @Composable
-internal fun UserAvatar(bytes: ByteArray?, initials: String, size: Int, modifier: Modifier = Modifier) {
-    val bitmap = remember(bytes) { bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() } }
+internal fun UserAvatar(bytes: ByteArray?, initials: String, size: Int, modifier: Modifier = Modifier, remoteId: String? = null) {
+    val loader = LocalAvatarLoader.current
+    val pixels = with(LocalDensity.current) { size.dp.roundToPx().coerceAtLeast(1) }
+    val source = bytes ?: remoteId
+    val bitmap = if (source == null) null else key(loader, source, pixels) {
+        var image by remember { mutableStateOf(loader.cached(source, pixels)?.asImageBitmap()) }
+        if (image == null) LaunchedEffect(Unit) { image = loader.load(source, pixels)?.asImageBitmap() }
+        image
+    }
     if (bitmap != null) {
         Image(bitmap, contentDescription = "Фото профиля", contentScale = ContentScale.Crop,
             modifier = modifier.size(size.dp).clip(CircleShape))
@@ -310,7 +454,8 @@ fun AccountRoot() {
     var connectionError by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
         try { account = AccountApi.restore(context) }
-        catch (_: Exception) { connectionError = "Не удалось связаться с сервером. Проверьте, что локальный backend запущен." }
+        catch (error: CancellationException) { throw error }
+        catch (_: Exception) { connectionError = CONNECTION_ERROR }
         finally { loading = false }
     }
     val logout: () -> Unit = {
@@ -320,26 +465,38 @@ fun AccountRoot() {
             SessionStore.clear(context); account = null; editingProfile = false
         }
     }
-    MaterialTheme(colorScheme = lightColorScheme(primary = Teal, onPrimary = Color.White, background = Canvas, surface = Color.White, onSurface = Ink)) {
-        when {
-            loading -> Box(Modifier.fillMaxSize().background(Canvas), Alignment.Center) { CircularProgressIndicator(color = Teal) }
-            account == null -> AuthenticationScreen(initialError = connectionError, onAuthenticated = { session -> SessionStore.save(context, session.token); account = session; connectionError = null })
-            account?.profileComplete != true || editingProfile -> QuestionnaireScreen(
-                account = account!!, onSaved = { updated -> account = updated; editingProfile = false }, onLogout = logout, onCancel = { editingProfile = false }
-            )
-            else -> MainExperience(account = account!!, onLogout = logout, onEditProfile = { editingProfile = true }, onDeleteAccount = {
-                val current = account
-                scope.launch {
-                    try {
-                        if (current != null) AccountApi.deleteAccount(current.token)
-                        SessionStore.clear(context); account = null; editingProfile = false; connectionError = null
-                    } catch (e: Exception) { connectionError = e.message ?: "Не удалось удалить аккаунт." }
-                }
-            })
+    val loader = remember(account?.token) { AvatarLoader(account?.token.orEmpty()) }
+    CompositionLocalProvider(LocalAvatarLoader provides loader) {
+        MaterialTheme(colorScheme = lightColorScheme(primary = Teal, onPrimary = Color.White, background = Canvas, surface = Color.White, onSurface = Ink)) {
+            when {
+                loading -> Box(Modifier.fillMaxSize().background(Canvas), Alignment.Center) { CircularProgressIndicator(color = Teal) }
+                account == null -> AuthenticationScreen(initialError = connectionError, onAuthenticated = { session -> account = session; connectionError = null })
+                account?.profileComplete != true || editingProfile -> QuestionnaireScreen(
+                    account = account!!, onSaved = { updated ->
+                        SessionStore.save(context, updated)
+                        account = updated
+                        editingProfile = false
+                    }, onLogout = logout, onCancel = { editingProfile = false }
+                )
+                else -> MainExperience(account = account!!, onLogout = logout, onEditProfile = { editingProfile = true }, onDeleteAccount = {
+                    val current = account
+                    scope.launch {
+                        try {
+                            if (current != null) {
+                                AccountApi.deleteAccount(current.token)
+                                try { ChatRepository.removeAccount(context, current.id) }
+                                finally { SessionStore.clear(context); account = null; editingProfile = false }
+                            }
+                            SessionStore.clear(context); account = null; editingProfile = false; connectionError = null
+                        } catch (e: Exception) { connectionError = e.message ?: "Не удалось удалить аккаунт." }
+                    }
+                })
+            }
         }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun AuthenticationScreen(initialError: String?, onAuthenticated: (AccountSession) -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
@@ -351,63 +508,122 @@ fun AccountRoot() {
     var newPassword by remember { mutableStateOf("") }
     var newPasswordVisible by remember { mutableStateOf(false) }
     var debugCode by remember { mutableStateOf<String?>(null) }
-    var info by remember { mutableStateOf(initialError) }
+    var info by remember { mutableStateOf<String?>(null) }
+    var connectionMessage by remember { mutableStateOf(initialError) }
+    var connectionAvailable by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
+    var refreshing by remember { mutableStateOf(false) }
+    val requestInProgress = busy || refreshing
+    val pullState = rememberPullToRefreshState()
     val registerMode = mode == "register"
     val codeMode = mode == "verify" || mode == "reset-confirm"
     fun perform(action: suspend () -> Unit) {
-        if (busy) return
-        busy = true; info = null
-        scope.launch { try { action() } catch (e: Exception) { info = e.message ?: "Не удалось выполнить запрос." } finally { busy = false } }
+        if (busy || refreshing) return
+        busy = true
+        info = null
+        connectionMessage = null
+        scope.launch {
+            try { action() }
+            catch (error: CancellationException) { throw error }
+            catch (_: IOException) {
+                connectionAvailable = false
+                connectionMessage = CONNECTION_ERROR
+            }
+            catch (error: Exception) { info = error.message ?: "Не удалось выполнить запрос." }
+            finally { busy = false }
+        }
     }
-    Column(Modifier.fillMaxSize().background(Canvas).verticalScroll(rememberScrollState()).padding(horizontal = 22.dp, vertical = 28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.size(62.dp).clip(RoundedCornerShape(20.dp)).background(Mint), Alignment.Center) { Text("S", color = Teal, fontSize = 28.sp, fontWeight = FontWeight.ExtraBold) }
-        Text("SIRIUS BIOTECH", Modifier.padding(top = 14.dp), color = Teal, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-        Text(when (mode) { "verify" -> "Подтвердите почту"; "reset-email", "reset-confirm" -> "Восстановление пароля"; "register" -> "Создать аккаунт"; else -> "С возвращением" }, Modifier.padding(top = 8.dp), color = Ink, fontSize = 25.sp, fontWeight = FontWeight.Bold)
-        Text(when (mode) { "verify" -> "Введите код, отправленный на $email"; "reset-email", "reset-confirm" -> "Восстановим доступ к вашему аккаунту"; "register" -> "Зарегистрируйтесь для участия в саммите"; else -> "Войдите, чтобы продолжить знакомство" }, Modifier.padding(top = 6.dp, bottom = 22.dp), color = Muted, textAlign = TextAlign.Center, fontSize = 13.sp)
-        if (mode == "login" || mode == "register" || mode == "reset-email") {
-            OutlinedTextField(email, { email = it }, Modifier.fillMaxWidth(), label = { Text("Электронная почта") }, leadingIcon = { Icon(Icons.Default.MailOutline, null) }, singleLine = true, shape = RoundedCornerShape(14.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email))
-            if (mode == "login" || mode == "register") {
-                Spacer(Modifier.height(10.dp))
-                OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), label = { Text("Пароль") }, leadingIcon = { Icon(Icons.Default.Lock, null) }, trailingIcon = { IconButton(onClick = { passwordVisible = !passwordVisible }) { Icon(if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility, if (passwordVisible) "Скрыть пароль" else "Показать пароль") } }, singleLine = true, shape = RoundedCornerShape(14.dp), visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-                if (registerMode) Text("Не менее 12 символов. Пароль хранится только в виде стойкого хеша.", Modifier.fillMaxWidth().padding(top = 7.dp), color = Muted, fontSize = 11.sp)
-            }
-        }
-        if (codeMode) {
-            OutlinedTextField(code, { code = it.take(6) }, Modifier.fillMaxWidth(), label = { Text("Код из письма") }, leadingIcon = { Icon(Icons.Default.MailOutline, null) }, singleLine = true, shape = RoundedCornerShape(14.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-            if (mode == "reset-confirm") { Spacer(Modifier.height(10.dp)); OutlinedTextField(newPassword, { newPassword = it }, Modifier.fillMaxWidth(), label = { Text("Новый пароль · от 12 символов") }, leadingIcon = { Icon(Icons.Default.Lock, null) }, trailingIcon = { IconButton(onClick = { newPasswordVisible = !newPasswordVisible }) { Icon(if (newPasswordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility, if (newPasswordVisible) "Скрыть пароль" else "Показать пароль") } }, singleLine = true, shape = RoundedCornerShape(14.dp), visualTransformation = if (newPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)) }
-            if (debugCode != null) Surface(Modifier.fillMaxWidth().padding(top = 10.dp), shape = RoundedCornerShape(12.dp), color = Mint) { Text("Локальный код для тестирования: $debugCode", Modifier.padding(12.dp), color = Teal, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
-        }
-        if (info != null) Text(info!!, Modifier.fillMaxWidth().padding(top = 10.dp), color = Color(0xFFB2473E), fontSize = 12.sp)
-        Spacer(Modifier.height(18.dp))
-        Button(onClick = {
-            when (mode) {
-                "register" -> {
-                    if (password.length < 12) { info = "Пароль должен содержать не менее 12 символов." }
-                    else perform { val result = AccountApi.register(email.trim(), password); debugCode = result.debugCode; code = ""; info = result.message; mode = "verify" }
+
+    fun refreshConnection() {
+        if (busy || refreshing) return
+        refreshing = true
+        connectionMessage = null
+        scope.launch {
+            try {
+                val restored = AccountApi.restore(context)
+                if (restored != null) {
+                    onAuthenticated(restored)
+                } else {
+                    AccountApi.checkConnection()
+                    connectionAvailable = true
+                    connectionMessage = "Сервер доступен."
                 }
-                "verify" -> perform { val result = AccountApi.verify(email.trim(), code); SessionStore.save(context, result.token); onAuthenticated(result) }
-                "reset-email" -> perform { val result = AccountApi.requestReset(email.trim()); debugCode = result.debugCode; info = result.message; code = ""; mode = "reset-confirm" }
-                "reset-confirm" -> if (newPassword.length < 12) info = "Новый пароль должен содержать не менее 12 символов." else perform { AccountApi.confirmReset(email.trim(), code, newPassword); info = "Пароль изменён. Теперь войдите с новым паролем."; password = ""; mode = "login" }
-                else -> perform { val result = AccountApi.login(email.trim(), password); SessionStore.save(context, result.token); onAuthenticated(result) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                connectionAvailable = false
+                connectionMessage = CONNECTION_ERROR
+            } finally {
+                refreshing = false
             }
-        }, Modifier.fillMaxWidth().height(52.dp), enabled = !busy, shape = RoundedCornerShape(14.dp)) {
-            if (busy) CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
-            else Text(when (mode) { "register" -> "Отправить код подтверждения"; "verify" -> "Подтвердить почту"; "reset-email" -> "Отправить код"; "reset-confirm" -> "Сохранить новый пароль"; else -> "Войти" }, fontWeight = FontWeight.SemiBold)
         }
-        if (mode == "verify") TextButton(onClick = { perform { val result = AccountApi.resend(email.trim()); debugCode = result.debugCode; info = result.message } }, enabled = !busy) { Text("Отправить код повторно") }
-        if (mode == "login") TextButton(onClick = { mode = "reset-email"; info = null }) { Text("Забыли пароль?") }
-        if (mode == "login" || mode == "register") {
-            HorizontalDivider(Modifier.padding(vertical = 12.dp), color = Line)
-            TextButton(onClick = { mode = if (mode == "login") "register" else "login"; info = null }) { Text(if (mode == "login") "Создать аккаунт" else "Уже есть аккаунт? Войти") }
+    }
+    Box(
+        Modifier.fillMaxSize().pullToRefresh(
+            isRefreshing = refreshing,
+            state = pullState,
+            enabled = !busy,
+            onRefresh = ::refreshConnection,
+        )
+    ) {
+        Column(Modifier.fillMaxSize().background(Canvas).verticalScroll(rememberScrollState()).padding(horizontal = 22.dp, vertical = 28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(Modifier.size(62.dp).clip(RoundedCornerShape(20.dp)).background(Mint), Alignment.Center) { Text("S", color = Teal, fontSize = 28.sp, fontWeight = FontWeight.ExtraBold) }
+            Text("SIRIUS BIOTECH", Modifier.padding(top = 14.dp), color = Teal, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+            Text(when (mode) { "verify" -> "Подтвердите почту"; "reset-email", "reset-confirm" -> "Восстановление пароля"; "register" -> "Создать аккаунт"; else -> "С возвращением" }, Modifier.padding(top = 8.dp), color = Ink, fontSize = 25.sp, fontWeight = FontWeight.Bold)
+            Text(when (mode) { "verify" -> "Введите код, отправленный на $email"; "reset-email", "reset-confirm" -> "Восстановим доступ к вашему аккаунту"; "register" -> "Зарегистрируйтесь для участия в саммите"; else -> "Войдите, чтобы продолжить знакомство" }, Modifier.padding(top = 6.dp, bottom = 22.dp), color = Muted, textAlign = TextAlign.Center, fontSize = 13.sp)
+            if (mode == "login" || mode == "register" || mode == "reset-email") {
+                OutlinedTextField(email, { email = it }, Modifier.fillMaxWidth(), label = { Text("Электронная почта") }, leadingIcon = { Icon(Icons.Default.MailOutline, null) }, singleLine = true, shape = RoundedCornerShape(14.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email))
+                if (mode == "login" || mode == "register") {
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(password, { password = it }, Modifier.fillMaxWidth(), label = { Text("Пароль") }, leadingIcon = { Icon(Icons.Default.Lock, null) }, trailingIcon = { IconButton(onClick = { passwordVisible = !passwordVisible }) { Icon(if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility, if (passwordVisible) "Скрыть пароль" else "Показать пароль") } }, singleLine = true, shape = RoundedCornerShape(14.dp), visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                    if (registerMode) Text("Не менее 12 символов. Пароль хранится только в виде стойкого хеша.", Modifier.fillMaxWidth().padding(top = 7.dp), color = Muted, fontSize = 11.sp)
+                }
+            }
+            if (codeMode) {
+                OutlinedTextField(code, { code = it.take(6) }, Modifier.fillMaxWidth(), label = { Text("Код из письма") }, leadingIcon = { Icon(Icons.Default.MailOutline, null) }, singleLine = true, shape = RoundedCornerShape(14.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                if (mode == "reset-confirm") { Spacer(Modifier.height(10.dp)); OutlinedTextField(newPassword, { newPassword = it }, Modifier.fillMaxWidth(), label = { Text("Новый пароль · от 12 символов") }, leadingIcon = { Icon(Icons.Default.Lock, null) }, trailingIcon = { IconButton(onClick = { newPasswordVisible = !newPasswordVisible }) { Icon(if (newPasswordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility, if (newPasswordVisible) "Скрыть пароль" else "Показать пароль") } }, singleLine = true, shape = RoundedCornerShape(14.dp), visualTransformation = if (newPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)) }
+                if (debugCode != null) Surface(Modifier.fillMaxWidth().padding(top = 10.dp), shape = RoundedCornerShape(12.dp), color = Mint) { Text("Локальный код для тестирования: $debugCode", Modifier.padding(12.dp), color = Teal, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
+            }
+            if (info != null) Text(info!!, Modifier.fillMaxWidth().padding(top = 10.dp), color = Color(0xFFB2473E), fontSize = 12.sp)
+            connectionMessage?.let { message ->
+                Text(message, Modifier.fillMaxWidth().padding(top = 10.dp),
+                    color = if (connectionAvailable) Teal else Color(0xFFB2473E), fontSize = 12.sp)
+            }
+            Spacer(Modifier.height(18.dp))
+            Button(onClick = {
+                when (mode) {
+                    "register" -> {
+                        if (password.length < 12) { info = "Пароль должен содержать не менее 12 символов." }
+                        else perform { val result = AccountApi.register(email.trim(), password); debugCode = result.debugCode; code = ""; info = result.message; mode = "verify" }
+                    }
+                    "verify" -> perform { val result = AccountApi.verify(email.trim(), code); SessionStore.save(context, result); onAuthenticated(result) }
+                    "reset-email" -> perform { val result = AccountApi.requestReset(email.trim()); debugCode = result.debugCode; info = result.message; code = ""; mode = "reset-confirm" }
+                    "reset-confirm" -> if (newPassword.length < 12) info = "Новый пароль должен содержать не менее 12 символов." else perform { AccountApi.confirmReset(email.trim(), code, newPassword); info = "Пароль изменён. Теперь войдите с новым паролем."; password = ""; mode = "login" }
+                    else -> perform { val result = AccountApi.login(email.trim(), password); SessionStore.save(context, result); onAuthenticated(result) }
+                }
+            }, Modifier.fillMaxWidth().height(52.dp), enabled = !requestInProgress, shape = RoundedCornerShape(14.dp)) {
+                if (busy) CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
+                else Text(when (mode) { "register" -> "Отправить код подтверждения"; "verify" -> "Подтвердить почту"; "reset-email" -> "Отправить код"; "reset-confirm" -> "Сохранить новый пароль"; else -> "Войти" }, fontWeight = FontWeight.SemiBold)
+            }
+            if (mode == "verify") TextButton(onClick = { perform { val result = AccountApi.resend(email.trim()); debugCode = result.debugCode; info = result.message } }, enabled = !requestInProgress) { Text("Отправить код повторно") }
+            if (mode == "login") TextButton(onClick = { mode = "reset-email"; info = null }) { Text("Забыли пароль?") }
+            if (mode == "login" || mode == "register") {
+                HorizontalDivider(Modifier.padding(vertical = 12.dp), color = Line)
+                TextButton(onClick = { mode = if (mode == "login") "register" else "login"; info = null }) { Text(if (mode == "login") "Создать аккаунт" else "Уже есть аккаунт? Войти") }
+            }
+            if (mode == "verify" || mode == "reset-email" || mode == "reset-confirm") TextButton(onClick = { mode = "login"; debugCode = null; info = null }) { Text("Назад ко входу") }
+            Text("Продолжая, вы используете тестовый аккаунт саммита. Регистрация в локальном режиме может быть открыта для любого адреса.", Modifier.fillMaxWidth().padding(top = 14.dp), color = Muted, textAlign = TextAlign.Center, fontSize = 10.sp, lineHeight = 15.sp)
         }
-        if (mode == "verify" || mode == "reset-email" || mode == "reset-confirm") TextButton(onClick = { mode = "login"; debugCode = null; info = null }) { Text("Назад ко входу") }
-        Text("Продолжая, вы используете тестовый аккаунт саммита. Регистрация в локальном режиме может быть открыта для любого адреса.", Modifier.fillMaxWidth().padding(top = 14.dp), color = Muted, textAlign = TextAlign.Center, fontSize = 10.sp, lineHeight = 15.sp)
+        PullToRefreshDefaults.Indicator(
+            state = pullState, isRefreshing = refreshing,
+            modifier = Modifier.align(Alignment.TopCenter),
+            containerColor = Color.White, color = Teal,
+        )
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun QuestionnaireScreen(account: AccountSession, onSaved: (AccountSession) -> Unit, onLogout: () -> Unit, onCancel: () -> Unit) {
+@Composable private fun QuestionnaireScreen(account: AccountSession, onSaved: suspend (AccountSession) -> Unit, onLogout: () -> Unit, onCancel: () -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
     var fullName by remember(account.id) { mutableStateOf(account.fullName) }
@@ -453,7 +669,7 @@ fun AccountRoot() {
         if (error != null) Text(error!!, Modifier.padding(top = 8.dp), color = Color(0xFFB2473E), fontSize = 12.sp)
         Button(onClick = {
             if (fullName.trim().length < 2 || organization.isBlank() || position.isBlank()) { error = "Заполните ФИО, организацию и должность или статус." }
-            else { busy = true; error = null; scope.launch { try { val updated = AccountApi.saveProfile(account, fullName.trim(), organization.trim(), position.trim(), category, interests.split(',').map(String::trim).filter(String::isNotBlank), about.trim(), phone.trim(), avatarBytes); SessionStore.save(context, updated.token); onSaved(updated) } catch (e: Exception) { error = e.message ?: "Не удалось сохранить анкету." } finally { busy = false } } }
+            else { busy = true; error = null; scope.launch { try { val updated = AccountApi.saveProfile(account, fullName.trim(), organization.trim(), position.trim(), category, interests.split(',').map(String::trim).filter(String::isNotBlank), about.trim(), phone.trim(), avatarBytes); onSaved(updated) } catch (e: Exception) { error = e.message ?: "Не удалось сохранить анкету." } finally { busy = false } } }
         }, Modifier.fillMaxWidth().padding(top = 15.dp).height(52.dp), enabled = !busy, shape = RoundedCornerShape(14.dp)) {
             if (busy) CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp) else Text(if (account.profileComplete) "Сохранить изменения" else "Сохранить анкету", fontWeight = FontWeight.SemiBold)
         }

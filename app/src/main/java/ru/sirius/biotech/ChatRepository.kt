@@ -1,0 +1,179 @@
+package ru.sirius.biotech
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+
+internal const val CHAT_MESSAGE_LIMIT = 4000
+
+internal data class ChatPeer(
+    val id: String,
+    val name: String,
+    val organization: String,
+    val hasAvatar: Boolean,
+) {
+    val initials get() = name.split(' ').mapNotNull { it.firstOrNull() }.take(2).joinToString("")
+
+    companion object {
+        private val serverId = Regex("[a-f0-9]{32}")
+
+        fun fromPerson(person: Person): ChatPeer? = person.takeIf { serverId.matches(it.id) }?.let {
+            ChatPeer(it.id, it.name, it.org, it.hasRemoteAvatar)
+        }
+    }
+}
+
+internal data class ChatMessage(
+    val id: Long,
+    val senderId: String,
+    val peer: ChatPeer,
+    val text: String,
+    val sentAt: String,
+) {
+    companion object {
+        fun fromJson(json: JSONObject): ChatMessage {
+            val peer = json.getJSONObject("peer")
+            return ChatMessage(
+                json.getLong("id"), json.getString("senderId"),
+                ChatPeer(peer.getString("id"), peer.getString("fullName"), peer.getString("organization"), peer.getBoolean("hasAvatar")),
+                json.getString("text"), json.getString("sentAt"),
+            )
+        }
+    }
+}
+
+internal data class ChatPage(val messages: List<ChatMessage>, val hasMore: Boolean)
+
+internal class ChatRepository(context: Context, private val account: AccountSession) {
+    private val cache = ChatCache.get(context)
+    private val changes = MutableStateFlow(0)
+    val revision = changes.asStateFlow()
+
+    suspend fun inbox(): List<ChatMessage> = withContext(Dispatchers.IO) {
+        cache.readableDatabase.rawQuery(
+            """SELECT * FROM messages WHERE account_id=? AND id IN
+                (SELECT MAX(id) FROM messages WHERE account_id=? GROUP BY peer_id) ORDER BY id DESC""",
+            arrayOf(account.id, account.id),
+        ).use { it.messages() }
+    }
+
+    suspend fun history(peerId: String, limit: Int): ChatPage = withContext(Dispatchers.IO) {
+        val messages = cache.readableDatabase.rawQuery(
+            "SELECT * FROM messages WHERE account_id=? AND peer_id=? ORDER BY id DESC LIMIT ?",
+            arrayOf(account.id, peerId, (limit + 1).toString()),
+        ).use { it.messages() }
+        ChatPage(messages.take(limit), messages.size > limit)
+    }
+
+    suspend fun sync() {
+        var after = withContext(Dispatchers.IO) {
+            cache.readableDatabase.rawQuery("SELECT last_id FROM sync_state WHERE account_id=?", arrayOf(account.id))
+                .use { if (it.moveToFirst()) it.getLong(0) else 0L }
+        }
+        do {
+            val page = AccountApi.chatMessages(account.token, after)
+            if (page.messages.isEmpty()) return
+            after = page.messages.last().id
+            save(page.messages, after)
+        } while (page.hasMore)
+    }
+
+    suspend fun send(peerId: String, text: String, clientId: String) {
+        val message = AccountApi.sendChatMessage(account.token, peerId, text, clientId)
+        save(listOf(message))
+    }
+
+    private suspend fun save(messages: List<ChatMessage>, cursor: Long? = null) {
+        withContext(Dispatchers.IO) {
+            val db = cache.writableDatabase
+            db.beginTransaction()
+            try {
+                for (message in messages) {
+                    db.replaceOrThrow("messages", null, ContentValues().apply {
+                        put("account_id", account.id)
+                        put("id", message.id)
+                        put("sender_id", message.senderId)
+                        put("peer_id", message.peer.id)
+                        put("peer_name", message.peer.name)
+                        put("peer_organization", message.peer.organization)
+                        put("peer_has_avatar", message.peer.hasAvatar)
+                        put("body", message.text)
+                        put("sent_at", message.sentAt)
+                    })
+                }
+                if (cursor != null) {
+                    db.execSQL("INSERT OR IGNORE INTO sync_state(account_id,last_id) VALUES(?,?)", arrayOf(account.id, cursor))
+                    db.execSQL("UPDATE sync_state SET last_id=MAX(last_id,?) WHERE account_id=?", arrayOf(cursor, account.id))
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+            changes.update { it + 1 }
+        }
+    }
+
+    private fun Cursor.messages(): List<ChatMessage> {
+        val id = getColumnIndexOrThrow("id")
+        val sender = getColumnIndexOrThrow("sender_id")
+        val peerId = getColumnIndexOrThrow("peer_id")
+        val peerName = getColumnIndexOrThrow("peer_name")
+        val peerOrganization = getColumnIndexOrThrow("peer_organization")
+        val peerHasAvatar = getColumnIndexOrThrow("peer_has_avatar")
+        val body = getColumnIndexOrThrow("body")
+        val sentAt = getColumnIndexOrThrow("sent_at")
+        return buildList {
+            while (moveToNext()) add(ChatMessage(
+                getLong(id), getString(sender),
+                ChatPeer(getString(peerId), getString(peerName), getString(peerOrganization), getInt(peerHasAvatar) != 0),
+                getString(body), getString(sentAt),
+            ))
+        }
+    }
+
+    companion object {
+        suspend fun removeAccount(context: Context, accountId: String) = withContext(Dispatchers.IO) {
+            val db = ChatCache.get(context).writableDatabase
+            db.beginTransaction()
+            try {
+                db.delete("messages", "account_id=?", arrayOf(accountId))
+                db.delete("sync_state", "account_id=?", arrayOf(accountId))
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
+    }
+}
+
+private class ChatCache(context: Context) : SQLiteOpenHelper(
+    context, File(context.noBackupFilesDir, "chats.sqlite").absolutePath, null, 1,
+) {
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE messages(
+            account_id TEXT NOT NULL, id INTEGER NOT NULL, sender_id TEXT NOT NULL,
+            peer_id TEXT NOT NULL, peer_name TEXT NOT NULL, peer_organization TEXT NOT NULL,
+            peer_has_avatar INTEGER NOT NULL, body TEXT NOT NULL, sent_at TEXT NOT NULL,
+            PRIMARY KEY(account_id, id))""")
+        db.execSQL("CREATE INDEX messages_by_peer ON messages(account_id, peer_id, id)")
+        db.execSQL("CREATE TABLE sync_state(account_id TEXT PRIMARY KEY, last_id INTEGER NOT NULL)")
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+
+    companion object {
+        private var instance: ChatCache? = null
+
+        @Synchronized
+        fun get(context: Context): ChatCache = instance ?: ChatCache(context.applicationContext).also { instance = it }
+    }
+}

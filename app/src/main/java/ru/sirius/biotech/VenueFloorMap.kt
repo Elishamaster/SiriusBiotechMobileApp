@@ -17,7 +17,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Rect
@@ -56,6 +55,15 @@ private val BuildingOutline = Color(0xFF809897)
 private val AreaOutline = Color(0xFFADBFBD)
 
 private data class MapCamera(val zoom: Float = 1f, val pan: Offset = Offset.Zero)
+
+private class MapLabel(val place: VenuePlace, val position: Offset, val minZoom: Float = 1f) {
+    // Measured on first appearance, then reused for every pan and zoom frame.
+    private var width = -1f
+    fun width(paint: Paint): Float {
+        if (width < 0f) width = paint.measureText(place.mapLabel)
+        return width
+    }
+}
 
 private class MapProjection(floor: VenueFloor, val viewport: IntSize, padding: Float) {
     private val mapWidth = floor.bounds.height
@@ -184,52 +192,80 @@ internal fun VenueFloorMap(
         camera = projection.constrain(MapCamera(nextZoom, nextPan))
     }
 
-    val markers = if (selection?.fromDrawing == true) listOf(selection) + floor.places else floor.places
-    val visibleMarkers = mutableListOf<Pair<VenuePlace, Offset>>()
-    val visibleBounds = Rect(0f, 0f, viewport.width.toFloat(), viewport.height.toFloat())
-    for (place in markers.sortedWith(
-        compareByDescending<VenuePlace> { it.id == selection?.id }.thenByDescending { it.overviewLabel }
-    )) {
-        val position = place.position ?: continue
-        val point = projection.toScreen(floor.toMap(position), camera)
-        if (!visibleBounds.contains(point)) continue
-        if (visibleMarkers.none { (_, anchor) -> (point - anchor).getDistance() < hitRadius * 2f }) {
-            visibleMarkers.add(place to point)
-        }
-    }
     val labelSize = with(density) { 12.sp.toPx() }
     val roomTextSize = with(density) { 11.sp.toPx() }
     val labelPaint = remember(labelSize) { mapLabelPaint(labelSize) }
     val roomPaint = remember(roomTextSize) { mapLabelPaint(roomTextSize) }
+    val labelPadding = with(density) { 4.dp.toPx() }
+    val visibleBounds = Rect(0f, 0f, viewport.width.toFloat(), viewport.height.toFloat())
     val controls = with(density) {
         Rect(visibleBounds.right - 58.dp.toPx(), visibleBounds.bottom - 155.dp.toPx(),
             visibleBounds.right, visibleBounds.bottom)
     }
-    val roomLabels = mutableListOf<Pair<VenuePlace, Rect>>()
-    if (camera.zoom >= RoomLabelsZoom) {
-        val taken = visibleMarkers.map { (_, anchor) -> Rect(anchor, hitRadius + labelSize) }.toMutableList()
-        taken.add(controls)
-        val labelPadding = with(density) { 4.dp.toPx() }
-        val labelHeight = roomPaint.descent() - roomPaint.ascent() + labelPadding
-        for (place in details?.places.orEmpty()) {
-            if (place.id == selection?.id) continue
-            val position = place.position ?: continue
-            val point = projection.toScreen(floor.toMap(position), camera)
-            if (!visibleBounds.contains(point)) continue
+    val markers = remember(floor, selection, labelPaint) {
+        val places = if (selection?.fromDrawing == true) listOf(selection) + floor.places else floor.places
+        places.sortedWith(
+            compareByDescending<VenuePlace> { it.id == selection?.id }.thenByDescending { it.overviewLabel }
+        ).mapNotNull { place -> place.position?.let { MapLabel(place, floor.toMap(it)) } }
+    }
+    val rooms = remember(floor, details, roomPaint) {
+        details?.places.orEmpty().mapNotNull { place ->
+            val position = place.position ?: return@mapNotNull null
             val label = place.mapLabel
-            if (label.firstOrNull()?.isDigit() != true && (camera.zoom < PlaceZoom || label.length > 28)) continue
-            if (label.getOrNull(3) == '-' && camera.zoom < RoomZoom) continue
-            val width = roomPaint.measureText(label) + labelPadding * 2
-            val bounds = Rect(point.x - width / 2, point.y - labelHeight / 2,
-                point.x + width / 2, point.y + labelHeight / 2)
-            if (visibleBounds.contains(bounds.topLeft) && visibleBounds.contains(bounds.bottomRight) &&
-                taken.none { it.overlaps(bounds) }) {
-                roomLabels.add(place to bounds)
-                taken.add(bounds.inflate(labelPadding / 2))
+            val numeric = label.firstOrNull()?.isDigit() == true
+            if (!numeric && label.length > 28) return@mapNotNull null
+            val minZoom = when {
+                label.getOrNull(3) == '-' -> RoomZoom
+                numeric -> RoomLabelsZoom
+                else -> PlaceZoom
+            }
+            MapLabel(place, floor.toMap(position), minZoom)
+        }
+    }
+
+    // Only changes in marker membership require composition. Positions are read in layout and drawing.
+    val visibleMarkers by remember(markers, projection, hitRadius) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            val view = camera
+            val distance = hitRadius * 2f / projection.scale(view)
+            buildList<MapLabel> {
+                for (marker in markers) {
+                    if (!visibleBounds.contains(projection.toScreen(marker.position, view))) continue
+                    if (none { (marker.position - it.position).getDistanceSquared() < distance * distance }) add(marker)
+                }
             }
         }
     }
-    val tappableRooms by rememberUpdatedState(roomLabels)
+    val roomLabels = remember(rooms, markers, projection, controls, hitRadius, labelPadding) {
+        derivedStateOf {
+            val view = camera
+            if (view.zoom < RoomLabelsZoom) return@derivedStateOf emptyList<Pair<VenuePlace, Rect>>()
+            val taken = visibleMarkers.mapTo(mutableListOf()) {
+                Rect(projection.toScreen(it.position, view), hitRadius + labelSize)
+            }
+            taken.add(controls)
+            val labelHeight = roomPaint.descent() - roomPaint.ascent() + labelPadding
+            val topLeft = projection.fromScreen(Offset.Zero, view)
+            val bottomRight = projection.fromScreen(visibleBounds.bottomRight, view)
+            val mapBounds = Rect(topLeft, bottomRight)
+            buildList {
+                for (room in rooms) {
+                    if (view.zoom < room.minZoom || !mapBounds.contains(room.position) || room.place.id == selection?.id) continue
+                    val point = projection.toScreen(room.position, view)
+                    val width = room.width(roomPaint) + labelPadding * 2
+                    val bounds = Rect(point.x - width / 2, point.y - labelHeight / 2,
+                        point.x + width / 2, point.y + labelHeight / 2)
+                    if (visibleBounds.contains(bounds.topLeft) && visibleBounds.contains(bounds.bottomRight) &&
+                        taken.none { it.overlaps(bounds) }) {
+                        add(room.place to bounds)
+                        taken.add(bounds.inflate(labelPadding / 2))
+                    }
+                }
+            }
+        }
+    }
+    val canZoomIn by remember { derivedStateOf { camera.zoom < MaxZoom } }
+    val canZoomOut by remember { derivedStateOf { camera.zoom > 1f } }
 
     Surface(
         modifier = modifier.padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
@@ -238,9 +274,8 @@ internal fun VenueFloorMap(
     ) {
         Box(
             Modifier.fillMaxSize()
-                .clip(RoundedCornerShape(20.dp))
                 .onSizeChanged { viewport = it }
-                .pointerInput(projection, plan) {
+                .pointerInput(projection, plan, roomLabels) {
                     detectTapGestures(
                         onTap = { location ->
                             val point = floor.fromMap(projection.fromScreen(location, camera))
@@ -251,7 +286,7 @@ internal fun VenueFloorMap(
                                 if (inPlan) onStart(point)
                                 return@detectTapGestures
                             }
-                            val room = tappableRooms.firstOrNull { (_, bounds) -> bounds.contains(location) }?.first
+                            val room = roomLabels.value.firstOrNull { (_, bounds) -> bounds.contains(location) }?.first
                             if (room != null) {
                                 selectPlace(room)
                                 return@detectTapGestures
@@ -315,10 +350,11 @@ internal fun VenueFloorMap(
                     }
                 }
 
-                val occupied = visibleMarkers.map { (_, anchor) -> Rect(anchor, hitRadius - 5.dp.toPx()) }
-                    .toMutableList()
+                val occupied = visibleMarkers.mapTo(mutableListOf()) {
+                    Rect(projection.toScreen(it.position, camera), hitRadius - 5.dp.toPx())
+                }
                 occupied.add(controls)
-                for ((room, bounds) in roomLabels) {
+                for ((room, bounds) in roomLabels.value) {
                     occupied.add(bounds)
                     drawRoundRect(Color.White.copy(alpha = .94f), bounds.topLeft, bounds.size,
                         CornerRadius(4.dp.toPx()))
@@ -327,10 +363,12 @@ internal fun VenueFloorMap(
                             bounds.center.y - (roomPaint.ascent() + roomPaint.descent()) / 2f, roomPaint)
                     }
                 }
-                for ((place, point) in visibleMarkers) {
+                for (marker in visibleMarkers) {
+                    val place = marker.place
+                    val point = projection.toScreen(marker.position, camera)
                     val active = place.id == selection?.id
                     if (!active && !place.overviewLabel && camera.zoom < 1.7f) continue
-                    val width = labelPaint.measureText(place.mapLabel) + 12.dp.toPx()
+                    val width = marker.width(labelPaint) + 12.dp.toPx()
                     val height = labelPaint.descent() - labelPaint.ascent() + 5.dp.toPx()
                     val candidates = listOf(
                         point.y + hitRadius,
@@ -368,7 +406,8 @@ internal fun VenueFloorMap(
                     drawCircle(Teal, 6.dp.toPx(), point)
                 }
             }
-            for ((place, point) in visibleMarkers.asReversed()) {
+            for (marker in visibleMarkers.asReversed()) key(marker.place.id) {
+                val place = marker.place
                 val active = place.id == selection?.id
                 IconButton(
                     onClick = {
@@ -376,6 +415,7 @@ internal fun VenueFloorMap(
                         else selectPlace(place)
                     },
                     modifier = Modifier.offset {
+                        val point = projection.toScreen(marker.position, camera)
                         IntOffset((point.x - hitRadius).roundToInt(), (point.y - hitRadius).roundToInt())
                     }.size(48.dp).semantics { selected = active },
                 ) {
@@ -398,13 +438,13 @@ internal fun VenueFloorMap(
                 Modifier.align(Alignment.BottomEnd).padding(8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                MapControl(Icons.Default.Add, "Увеличить карту", camera.zoom < MaxZoom) {
+                MapControl(Icons.Default.Add, "Увеличить карту", canZoomIn) {
                     transform(camera.zoom * 1.5f)
                 }
-                MapControl(Icons.Default.Remove, "Уменьшить карту", camera.zoom > 1f) {
+                MapControl(Icons.Default.Remove, "Уменьшить карту", canZoomOut) {
                     transform(camera.zoom / 1.5f)
                 }
-                MapControl(Icons.Default.FitScreen, "Показать этаж целиком", camera.zoom > 1f) {
+                MapControl(Icons.Default.FitScreen, "Показать этаж целиком", canZoomOut) {
                     camera = MapCamera()
                 }
             }

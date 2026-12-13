@@ -5,6 +5,7 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadVenueRouting, makeVenueRoute, VenueRouteError } from './venue-routing.mjs';
+import { createMeetingService } from './meetings.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const dbPath = resolve(process.env.SIRIUS_DB_PATH || `${root}/data/sirius-dev.sqlite`);
@@ -13,6 +14,7 @@ const db = new DatabaseSync(dbPath);
 const venueRouting = loadVenueRouting();
 db.exec(`
 PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
 PRAGMA journal_mode = WAL;
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_salt TEXT NOT NULL,
@@ -47,6 +49,18 @@ CREATE TABLE IF NOT EXISTS local_content (
   id TEXT NOT NULL, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL,
   PRIMARY KEY(kind, id)
 );
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  sender_id TEXT NOT NULL REFERENCES users(id),
+  recipient_id TEXT NOT NULL REFERENCES users(id),
+  client_id TEXT NOT NULL,
+  body TEXT NOT NULL,
+  sent_at TEXT NOT NULL,
+  CHECK(sender_id <> recipient_id),
+  UNIQUE(sender_id, client_id)
+);
+CREATE INDEX IF NOT EXISTS idx_chat_sender ON chat_messages(sender_id, id);
+CREATE INDEX IF NOT EXISTS idx_chat_recipient ON chat_messages(recipient_id, id);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_users_status ON users(account_status);
 `);
@@ -67,8 +81,8 @@ const challengePepper = process.env.CHALLENGE_PEPPER || 'local-only-pepper';
 const challengeDigest = value => createHash('sha256').update(challengePepper + ':' + value).digest('hex');
 if (process.env.NODE_ENV === 'production' && !process.env.CHALLENGE_PEPPER) throw new Error('CHALLENGE_PEPPER must be configured in production.');
 const loginAttempts = new Map();
-const remoteContentBaseUrl = String(process.env.SIRIUS_CONTENT_BASE_URL || '').replace(/\/$/, '');
 const remoteContentAdminCode = process.env.SIRIUS_CONTENT_ADMIN_CODE || '';
+const remoteContentBaseUrl = remoteContentAdminCode ? contentPanelBaseUrl() : null;
 const localContentToken = process.env.NODE_ENV === 'development' ? process.env.SIRIUS_LOCAL_CONTENT_TOKEN : '';
 const remoteContentCacheTtlMs = Math.max(5_000, Number(process.env.SIRIUS_CONTENT_CACHE_TTL_MS) || 30_000);
 let remoteContentCookie = '';
@@ -99,9 +113,18 @@ function normalizePhone(value) {
 }
 class HttpError extends Error { constructor(status, code, message) { super(message); this.status = status; this.code = code; } }
 const fail = (status, code, message) => { throw new HttpError(status, code, message); };
+const meetings = createMeetingService(db, fail);
 function send(res, status, payload) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(payload));
+}
+function sendError(res, error) {
+  const expected = error instanceof HttpError || error instanceof VenueRouteError;
+  const status = expected ? error.status : 500;
+  const code = expected ? error.code : 'INTERNAL_ERROR';
+  const message = expected ? error.message : 'Внутренняя ошибка сервера.';
+  if (status === 500) console.error(error);
+  return send(res, status, { error: { code, message } });
 }
 async function readJson(req, maxBytes = 64 * 1024) {
   const chunks = [];
@@ -192,15 +215,45 @@ function bundle(user) {
   };
 }
 
-function cookieHeader(response) {
-  const values = typeof response.headers.getSetCookie === 'function'
-    ? response.headers.getSetCookie()
-    : [response.headers.get('set-cookie')].filter(Boolean);
-  return values.map(value => value.split(';', 1)[0]).filter(Boolean).join('; ');
+const chatPageSize = 100;
+const chatPage = db.prepare(`
+  WITH page AS (
+    SELECT * FROM (
+      SELECT id, sender_id, recipient_id AS peer_id, body, sent_at
+      FROM chat_messages WHERE sender_id=? AND id>?
+      UNION ALL
+      SELECT id, sender_id, sender_id AS peer_id, body, sent_at
+      FROM chat_messages WHERE recipient_id=? AND id>?
+    ) ORDER BY id LIMIT ?
+  )
+  SELECT page.*, p.full_name, p.organization, p.avatar_data IS NOT NULL AS has_avatar
+  FROM page LEFT JOIN profiles p ON p.user_id=page.peer_id
+  ORDER BY page.id
+`);
+function chatMessage(row) {
+  return {
+    id: row.id, senderId: row.sender_id, text: row.body, sentAt: row.sent_at,
+    peer: {
+      id: row.peer_id, fullName: row.full_name || 'Участник недоступен',
+      organization: row.organization || '', hasAvatar: Boolean(row.has_avatar),
+    },
+  };
+}
+
+function contentPanelBaseUrl() {
+  const configError = 'SIRIUS_CONTENT_BASE_URL must use HTTPS without credentials, a query, or a fragment (HTTP loopback is allowed in development).';
+  const url = URL.parse(process.env.SIRIUS_CONTENT_BASE_URL || '');
+  if (!url) throw new Error(configError);
+  const localHttp = process.env.NODE_ENV === 'development' && url.protocol === 'http:' &&
+    ['127.0.0.1', '[::1]'].includes(url.hostname);
+  if ((!localHttp && url.protocol !== 'https:') || url.username || url.password || url.search || url.hash) {
+    throw new Error(configError);
+  }
+  return `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
 }
 
 async function loginToContentPanel() {
-  if (!remoteContentBaseUrl || !remoteContentAdminCode) {
+  if (!remoteContentAdminCode) {
     fail(503, 'CONTENT_SYNC_NOT_CONFIGURED', 'На сервере не настроен доступ к панели организатора.');
   }
   let response;
@@ -215,9 +268,9 @@ async function loginToContentPanel() {
   } catch {
     fail(502, 'CONTENT_SOURCE_UNAVAILABLE', 'Панель организатора временно недоступна.');
   }
-  if (!response.ok) fail(502, 'CONTENT_SOURCE_AUTH_FAILED', 'Не удалось авторизовать сервер в панели организатора.');
   await response.body?.cancel();
-  const cookie = cookieHeader(response);
+  if (!response.ok) fail(502, 'CONTENT_SOURCE_AUTH_FAILED', 'Не удалось авторизовать сервер в панели организатора.');
+  const cookie = response.headers.getSetCookie().map(value => value.split(';', 1)[0]).filter(Boolean).join('; ');
   if (!cookie) fail(502, 'CONTENT_SOURCE_AUTH_FAILED', 'Панель организатора не выдала серверную сессию.');
   return cookie;
 }
@@ -240,27 +293,28 @@ function publishedPosts(payload) {
       startTime: String(row.start_time || row.startTime || '').trim(),
       endTime: String(row.end_time || row.endTime || '').trim(),
       room: String(row.room ?? '').trim(),
-      label: String(row.label || '').trim(),
-      url: webNewsUrl(row.url)
+      label: String(row.label || '').trim()
     }))
     .filter(row => row.title);
 }
 
-function publishedSessions(payload) {
+function publishedSessions(payload, allowUnlabelled = false) {
   return payload.filter(row => {
-    const status = row?.label || row?.status;
-    return status === 'PUBLISHED' || /^ADAPTED\d{4}$/.test(status);
+    if (!row) return false;
+    const status = row.label || row.status;
+    return status === 'PUBLISHED' || /^ADAPTED\d{4}$/.test(status) || (allowUnlabelled && !status);
   }).map(row => {
     const speakers = Array.isArray(row.speakers) ? row.speakers : [];
     return {
       id: String(row.id ?? '').trim(),
       title: String(row.title ?? '').trim(),
       date: String(row.date ?? '').trim(),
-      startTime: String(row.start_time ?? '').trim(),
-      endTime: String(row.end_time ?? '').trim(),
+      startTime: String(row.startTime ?? row.start_time ?? '').trim(),
+      endTime: String(row.endTime ?? row.end_time ?? '').trim(),
       room: String(row.room ?? '').trim(),
       description: String(row.description ?? '').trim(),
-      speakers: [...new Set(speakers.map(speaker => String(speaker?.name ?? '').trim()).filter(Boolean))],
+      speakers: [...new Set(speakers.map(speaker =>
+        String((typeof speaker === 'string' ? speaker : speaker?.name) ?? '').trim()).filter(Boolean))],
       speaker: String(row.speaker ?? '').trim(),
     };
   }).filter(row => row.id && row.title && /^\d{4}-\d{2}-\d{2}$/.test(row.date));
@@ -272,9 +326,6 @@ function listLocalContent(kind) {
 }
 
 async function handleLocalContent(req, res, kind, id) {
-  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) {
-    fail(403, 'ADMIN_LOCAL_ONLY', 'Административный API доступен только локально.');
-  }
   const token = /^Bearer (.+)$/i.exec(req.headers.authorization || '')?.[1];
   if (!token || !timingSafeEqual(Buffer.from(digest(token), 'hex'), Buffer.from(digest(localContentToken), 'hex'))) {
     fail(401, 'ADMIN_AUTH_REQUIRED', 'Нужен локальный административный токен.');
@@ -340,14 +391,20 @@ async function handleLocalContent(req, res, kind, id) {
   return send(res, method === 'POST' ? 201 : 200, record);
 }
 
-function webNewsUrl(value) {
-  if (typeof value !== 'string') return '';
-  try {
-    const url = new URL(value);
-    return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password ? url.href : '';
-  } catch {
-    return '';
-  }
+function startLocalContentServer() {
+  const server = createServer(async (req, res) => {
+    try {
+      const path = new URL(req.url, 'http://127.0.0.1').pathname;
+      const match = /^\/admin\/api\/(posts|sessions)(?:\/([A-Za-z0-9_-]{1,128}))?\/?$/.exec(path);
+      if (!match) fail(404, 'NOT_FOUND', 'Метод не найден.');
+      await handleLocalContent(req, res, match[1], match[2]);
+    } catch (error) {
+      sendError(res, error);
+    }
+  });
+  server.listen(Number(process.env.SIRIUS_LOCAL_CONTENT_PORT || 8081), '127.0.0.1', () => {
+    console.log(`Local content admin API listening on http://127.0.0.1:${server.address().port}/admin/api/`);
+  });
 }
 
 async function readRemoteContent(kind, cookie) {
@@ -425,16 +482,14 @@ const server = createServer(async (req, res) => {
   res.setHeader('Vary', 'Origin');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
   try {
     const url = new URL(req.url, 'http://localhost');
     const path = url.pathname.replace(/\/$/, '');
-    if (req.method === 'GET' && path === '/health') return send(res, 200, { ok: true, service: 'sirius-api', database: 'sqlite', time: nowIso() });
-
-    const localContentRoute = /^\/admin\/api\/(posts|sessions)(?:\/([A-Za-z0-9_-]{1,128}))?$/.exec(path);
-    if (localContentToken && localContentRoute) {
-      return await handleLocalContent(req, res, localContentRoute[1], localContentRoute[2]);
+    if (req.method === 'OPTIONS' && (path === '/health' || path.startsWith('/api/v1/'))) {
+      res.writeHead(204);
+      return res.end();
     }
+    if (req.method === 'GET' && path === '/health') return send(res, 200, { ok: true, service: 'sirius-api', database: 'sqlite', time: nowIso() });
 
     if (req.method === 'POST' && path === '/api/v1/auth/register') {
       const body = await readJson(req); const email = normalizeEmail(body.email); const password = String(body.password || '');
@@ -494,7 +549,9 @@ const server = createServer(async (req, res) => {
 
     if (req.method === 'GET' && path === '/api/v1/participants') {
       const auth = getAuth(req);
-      const rows = db.prepare(`SELECT u.id,p.full_name,p.organization,p.position_status,p.category,p.interests_json,p.about,p.avatar_data,p.avatar_mime_type
+      const compact = url.searchParams.get('avatars') === 'lazy';
+      const avatarColumns = compact ? 'p.avatar_data IS NOT NULL AS has_avatar' : 'p.avatar_data,p.avatar_mime_type';
+      const rows = db.prepare(`SELECT u.id,p.full_name,p.organization,p.position_status,p.category,p.interests_json,p.about,${avatarColumns}
         FROM users u JOIN profiles p ON p.user_id=u.id
         WHERE u.account_status='active' AND p.completed=1 AND u.id<>?
         ORDER BY p.full_name COLLATE NOCASE`).all(auth.id);
@@ -502,9 +559,83 @@ const server = createServer(async (req, res) => {
         id: person.id, fullName: person.full_name, organization: person.organization,
         positionStatus: person.position_status, category: person.category,
         interests: JSON.parse(person.interests_json), about: person.about,
-        avatarBase64: person.avatar_data ? Buffer.from(person.avatar_data).toString('base64') : null,
-        avatarMimeType: person.avatar_mime_type || null
+        ...(compact ? { hasAvatar: Boolean(person.has_avatar) } : {
+          avatarBase64: person.avatar_data ? Buffer.from(person.avatar_data).toString('base64') : null,
+          avatarMimeType: person.avatar_mime_type || null
+        })
       })) });
+    }
+
+    const avatarRoute = /^\/api\/v1\/participants\/([a-f0-9]{32})\/avatar$/.exec(path);
+    if (req.method === 'GET' && avatarRoute) {
+      const auth = getAuth(req);
+      const row = db.prepare(`SELECT p.avatar_data FROM users u JOIN profiles p ON p.user_id=u.id
+        WHERE u.id=? AND u.id<>? AND u.account_status='active' AND p.completed=1`).get(avatarRoute[1], auth.id);
+      if (!row?.avatar_data) fail(404, 'AVATAR_NOT_FOUND', 'Фото недоступно.');
+      res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store' });
+      return res.end(row.avatar_data);
+    }
+
+    if (req.method === 'GET' && path === '/api/v1/chats/messages') {
+      const { id } = getAuth(req);
+      const after = url.searchParams.get('after') ?? '0';
+      const cursor = Number(after);
+      if (!/^\d+$/.test(after) || !Number.isSafeInteger(cursor)) {
+        fail(400, 'INVALID_CHAT_CURSOR', 'Неверный курсор истории сообщений.');
+      }
+      const rows = chatPage.all(id, cursor, id, cursor, chatPageSize + 1);
+      return send(res, 200, { messages: rows.slice(0, chatPageSize).map(chatMessage), hasMore: rows.length > chatPageSize });
+    }
+
+    const chatRoute = /^\/api\/v1\/chats\/([a-f0-9]{32})\/messages$/.exec(path);
+    if (req.method === 'POST' && chatRoute) {
+      const body = await readJson(req);
+      const { id } = getAuth(req);
+      const peerId = chatRoute[1];
+      const text = typeof body?.text === 'string' ? body.text.trim() : '';
+      const clientId = body?.clientId;
+      if (typeof clientId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(clientId) ||
+          !text || text.length > 4000) {
+        fail(400, 'INVALID_CHAT_MESSAGE', 'Сообщение должно содержать от 1 до 4000 символов и иметь идентификатор отправки.');
+      }
+      const existing = db.prepare('SELECT * FROM chat_messages WHERE sender_id=? AND client_id=?').get(id, clientId);
+      if (existing && (existing.recipient_id !== peerId || existing.body !== text)) {
+        fail(409, 'CHAT_MESSAGE_CONFLICT', 'Идентификатор уже использован для другого сообщения.');
+      }
+      const peer = db.prepare(`SELECT p.full_name, p.organization, p.avatar_data IS NOT NULL AS has_avatar
+        FROM profiles p JOIN users u ON u.id=p.user_id WHERE p.user_id=? AND p.completed=1 AND u.account_status='active'`).get(peerId);
+      if (!existing && (id === peerId || !peer)) {
+        fail(404, 'CHAT_PEER_NOT_FOUND', 'Участник недоступен для переписки.');
+      }
+      const sentAt = existing?.sent_at ?? nowIso();
+      const messageId = existing?.id ?? Number(db.prepare(
+        'INSERT INTO chat_messages(sender_id, recipient_id, client_id, body, sent_at) VALUES(?,?,?,?,?)'
+      ).run(id, peerId, clientId, text, sentAt).lastInsertRowid);
+      return send(res, existing ? 200 : 201, { message: chatMessage({
+        ...peer, id: messageId, sender_id: id, peer_id: peerId, body: text, sent_at: sentAt,
+      }) });
+    }
+
+    if (req.method === 'GET' && path === '/api/v1/meetings/availability') {
+      const { id } = getAuth(req);
+      return send(res, 200, meetings.availability(id, url.searchParams.get('peerId') ?? ''));
+    }
+
+    if (path === '/api/v1/meetings') {
+      if (req.method === 'GET') return send(res, 200, { meetings: meetings.list(getAuth(req).id) });
+      if (req.method === 'POST') {
+        const body = await readJson(req, 2048);
+        const result = meetings.create(getAuth(req).id, body);
+        return send(res, result.created ? 201 : 200, { meeting: result.meeting });
+      }
+    }
+
+    const meetingAction = /^\/api\/v1\/meetings\/(\d+)\/(accept|decline|cancel)$/.exec(path);
+    if (req.method === 'POST' && meetingAction) {
+      const { id } = getAuth(req);
+      const meetingId = Number(meetingAction[1]);
+      if (!Number.isSafeInteger(meetingId)) fail(404, 'MEETING_NOT_FOUND', 'Встреча не найдена.');
+      return send(res, 200, { meeting: meetings.change(id, meetingId, meetingAction[2]) });
     }
 
     if (req.method === 'GET' && ['/api/v1/news', '/api/v1/program'].includes(path)) {
@@ -512,7 +643,9 @@ const server = createServer(async (req, res) => {
       const kind = path === '/api/v1/news' ? 'posts' : 'sessions';
       if (!remoteContentAdminCode && localContentToken) {
         const local = listLocalContent(kind);
-        return send(res, 200, kind === 'posts' ? { posts: publishedPosts(local), syncedAt: nowIso() } : { sessions: local });
+        return send(res, 200, kind === 'posts'
+          ? { posts: publishedPosts(local), syncedAt: nowIso() }
+          : { sessions: publishedSessions(local, true) });
       }
       const result = await fetchRemoteContent(kind, url.searchParams.get('refresh') === '1');
       return send(res, 200, { [kind]: result[kind], syncedAt: result.syncedAt });
@@ -548,11 +681,20 @@ const server = createServer(async (req, res) => {
       }
       if (req.method === 'POST' && path === '/api/v1/users/me/delete') {
         const replacementEmail = `deleted+${auth.id}@invalid.local`;
-        db.prepare('DELETE FROM email_challenges WHERE email=?').run(auth.email);
-        db.prepare('DELETE FROM pending_registrations WHERE email=?').run(auth.email);
-        db.prepare('UPDATE users SET email=?,account_status=\'deleted\',updated_at=? WHERE id=?').run(replacementEmail, nowIso(), auth.id);
-        db.prepare('DELETE FROM profiles WHERE user_id=?').run(auth.id);
-        db.prepare('DELETE FROM sessions WHERE user_id=?').run(auth.id);
+        const now = nowIso();
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          meetings.cancelForDeletedAccount(auth.id, now);
+          db.prepare('DELETE FROM email_challenges WHERE email=?').run(auth.email);
+          db.prepare('DELETE FROM pending_registrations WHERE email=?').run(auth.email);
+          db.prepare("UPDATE users SET email=?,account_status='deleted',updated_at=? WHERE id=?").run(replacementEmail, now, auth.id);
+          db.prepare('DELETE FROM profiles WHERE user_id=?').run(auth.id);
+          db.prepare('DELETE FROM sessions WHERE user_id=?').run(auth.id);
+          db.exec('COMMIT');
+        } catch (error) {
+          db.exec('ROLLBACK');
+          throw error;
+        }
         return send(res, 200, { message: 'Учётная запись и профиль удалены.' });
       }
     }
@@ -562,17 +704,16 @@ const server = createServer(async (req, res) => {
     }
     fail(404, 'NOT_FOUND', 'Метод не найден.');
   } catch (error) {
-    const expected = error instanceof HttpError || error instanceof VenueRouteError;
-    const status = expected ? error.status : 500;
-    const code = expected ? error.code : 'INTERNAL_ERROR';
-    const message = expected ? error.message : 'Внутренняя ошибка сервера.';
-    if (status === 500) console.error(error);
-    return send(res, status, { error: { code, message } });
+    return sendError(res, error);
   }
 });
 
 const host = process.env.HOST || '0.0.0.0';
 const port = Number(process.env.PORT || 8080);
-server.listen(port, host, () => console.log(`Sirius API listening on ${host}:${port}; open http://localhost:${port}/health in a browser; Android emulator API: http://10.0.2.2:${port}/api/v1/; SQLite: ${dbPath}`));
+server.listen(port, host, () => {
+  const boundPort = server.address().port;
+  console.log(`Sirius API listening on ${host}:${boundPort}; open http://localhost:${boundPort}/health in a browser; Android emulator API: http://10.0.2.2:${boundPort}/api/v1/; SQLite: ${dbPath}`);
+});
+if (localContentToken) startLocalContentServer();
 process.on('SIGINT', () => { server.close(); db.close(); process.exit(0); });
 process.on('SIGTERM', () => { server.close(); db.close(); process.exit(0); });

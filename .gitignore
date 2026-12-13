@@ -34,6 +34,7 @@ node_modules/
 
 # Non-public input data and distributable builds
 /ProjectTemp/
+/tools/import_venue_rooms.py
 /vendor/sbs-navigator/
 /app/src/sbs/
 /app/src/main/assets/venue/*

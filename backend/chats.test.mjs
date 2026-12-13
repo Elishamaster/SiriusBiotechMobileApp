@@ -1,0 +1,95 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+
+test('private chat history persists, paginates, and can be retrieved only by its participants', { timeout: 20000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'sirius-chats-'));
+  const path = join(dir, 'test.sqlite');
+  let server;
+  async function stop() {
+    if (server?.exitCode === null && server.signalCode === null) {
+      const closed = once(server, 'close');
+      server.kill();
+      await closed;
+    }
+  }
+  t.after(async () => {
+    await stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  async function start() {
+    server = spawn(process.execPath, ['server.mjs'], {
+      cwd: import.meta.dirname, windowsHide: true,
+      env: { HOST: '127.0.0.1', PORT: '0', SIRIUS_DB_PATH: path },
+    });
+    const [line] = await once(server.stdout, 'data');
+    const port = line.toString().match(/http:\/\/localhost:(\d+)/)[1];
+    return `http://127.0.0.1:${port}/api/v1/chats`;
+  }
+  let base = await start();
+  const db = new DatabaseSync(path);
+  const users = ['a', 'b', 'c', 'd'].map(token => ({ token, id: token.repeat(32) }));
+  const [alice, bob, carol, incomplete] = users;
+  try {
+    for (const { id, token } of users) {
+      db.prepare("INSERT INTO users VALUES(?,?,'','','','active','','')").run(id, token + '@example.test');
+      db.prepare("INSERT INTO profiles(user_id,full_name,completed,updated_at) VALUES(?,?,?,'')").run(id, token, Number(id !== incomplete.id));
+      db.prepare("INSERT INTO sessions VALUES(?,?,?,'')").run(createHash('sha256').update(token).digest('hex'), id, Date.now() + 60000);
+    }
+  } finally { db.close(); }
+
+  const headers = user => ({ Authorization: `Bearer ${user.token}` });
+  const send = (from, to, text, clientId = randomUUID()) => fetch(`${base}/${to.id}/messages`, {
+    method: 'POST', headers: { ...headers(from), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, clientId }),
+  });
+  const read = (user, after = 0) => fetch(`${base}/messages?after=${after}`, { headers: headers(user) });
+  assert.equal((await fetch(`${base}/messages`)).status, 401);
+  assert.equal((await read(alice, -1)).status, 400);
+  assert.equal((await send(alice, alice, 'hello')).status, 404);
+  assert.equal((await send(alice, incomplete, 'hello')).status, 404);
+  assert.equal((await send(alice, bob, '  ')).status, 400);
+  assert.equal((await send(alice, bob, 'x'.repeat(4001))).status, 400);
+
+  const clientId = randomUUID();
+  const first = await send(alice, bob, '  Привет!  ', clientId);
+  assert.equal(first.status, 201);
+  const { message } = await first.json();
+  assert.equal(message.text, 'Привет!');
+  assert.equal(message.peer.id, bob.id);
+  const retry = await send(alice, bob, 'Привет!', clientId);
+  assert.equal(retry.status, 200);
+  assert.deepEqual((await retry.json()).message, message);
+  assert.equal((await send(alice, carol, 'Привет!', clientId)).status, 409);
+
+  const replyResponse = await send(bob, alice, 'Ответ');
+  assert.equal(replyResponse.status, 201);
+  const reply = (await replyResponse.json()).message;
+  assert.equal((await send(carol, bob, 'Отдельный чат')).status, 201);
+  for (let index = 0; index < 100; index++) {
+    assert.equal((await send(alice, bob, String(index))).status, 201);
+  }
+  const page = await (await read(alice)).json();
+  assert.equal(page.hasMore, true);
+  assert.equal(page.messages.length, 100);
+  assert.deepEqual(page.messages.slice(0, 2).map(row => [row.id, row.senderId, row.peer.id]), [
+    [message.id, alice.id, bob.id], [reply.id, bob.id, bob.id],
+  ]);
+  const next = await (await read(alice, page.messages.at(-1).id)).json();
+  assert.equal(next.hasMore, false);
+  assert.deepEqual(next.messages.map(row => row.text), ['98', '99']);
+  const received = await (await read(bob)).json();
+  assert.equal(received.messages[0].peer.id, alice.id);
+  assert.equal(received.messages[0].senderId, alice.id);
+  assert.deepEqual((await (await read(carol)).json()).messages.map(row => row.text), ['Отдельный чат']);
+
+  await stop();
+  base = await start();
+  assert.deepEqual(await (await read(alice, page.messages.at(-1).id)).json(), next);
+});

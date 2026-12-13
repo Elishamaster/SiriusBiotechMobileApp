@@ -523,30 +523,38 @@ private fun VenueFinderDialog(
     var query by rememberSaveable { mutableStateOf("") }
     val allFloors = mode != VenueFinderMode.Floor
     val focusRequester = remember { FocusRequester() }
-    val index = remember(mode, currentFloor, places, destination, availableStarts) {
-        val floors = if (allFloors) venueFloors else listOf(currentFloor)
-        floors.flatMap { floor -> places.getValue(floor).filter { place ->
-            destination == null || (place.position != null && place.id != destination.placeId &&
-                (availableStarts == null || place.id in availableStarts))
-        }.map { VenueSearchEntry(floor, it) } }
+    val index by produceState<List<VenueSearchEntry>?>(null, mode, currentFloor, places, destination, availableStarts) {
+        value = withContext(Dispatchers.Default) {
+            val floors = if (allFloors) venueFloors else listOf(currentFloor)
+            floors.flatMap { floor -> places.getValue(floor).filter { place ->
+                destination == null || (place.position != null && place.id != destination.placeId &&
+                    (availableStarts == null || place.id in availableStarts))
+            }.map { VenueSearchEntry(floor, it) } }
+        }
     }
-    val results = remember(index, query) {
-        val normalized = normalizeSearchText(query)
-        val tokens = normalized.split(' ').filter(String::isNotBlank)
-        val numberQuery = normalized.firstOrNull()?.isDigit() == true &&
-            tokens.none { it.length >= 2 && it.all(Char::isLetter) }
-        val code = roomSearchKey(normalized)
-        index.filter { entry ->
-            val label = entry.place.mapLabel
-            if (numberQuery && entry.place.fromDrawing && label.firstOrNull()?.isDigit() == true) {
-                entry.roomCode.contains(code)
-            } else {
-                tokens.all { entry.searchable.contains(it) }
-            }
-        }.sortedWith(compareByDescending<VenueSearchEntry> { entry ->
-            code.isNotEmpty() && entry.roomCode == code
-        }.thenBy { (_, place) -> place.position == null })
+    val entries = index
+    val input = query
+    val matches by produceState<List<VenueSearchEntry>?>(null, entries, input) {
+        if (entries == null) return@produceState
+        value = withContext(Dispatchers.Default) {
+            val normalized = normalizeSearchText(input)
+            val tokens = normalized.split(' ').filter(String::isNotBlank)
+            val numberQuery = normalized.firstOrNull()?.isDigit() == true &&
+                tokens.none { it.length >= 2 && it.all(Char::isLetter) }
+            val code = roomSearchKey(normalized)
+            entries.filter { entry ->
+                val label = entry.place.mapLabel
+                if (numberQuery && entry.place.fromDrawing && label.firstOrNull()?.isDigit() == true) {
+                    entry.roomCode.contains(code)
+                } else {
+                    tokens.all { entry.searchable.contains(it) }
+                }
+            }.sortedWith(compareByDescending<VenueSearchEntry> { entry ->
+                code.isNotEmpty() && entry.roomCode == code
+            }.thenBy { (_, place) -> place.position == null })
+        }
     }
+    val results = matches.orEmpty()
 
     VenueFullScreenDialog(onDismiss) {
         Row(Modifier.padding(start = 4.dp, end = 16.dp, top = 4.dp, bottom = 8.dp),
@@ -591,13 +599,13 @@ private fun VenueFinderDialog(
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
         )
         if (mode == VenueFinderMode.Search) LaunchedEffect(Unit) { focusRequester.requestFocus() }
-        if (details == null) {
+        if (details == null || matches == null) {
             LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp))
         } else if (details.getValue(currentFloor.level) == null || (allFloors && details.values.any { it == null })) {
             Text("Часть помещений не загрузилась", Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                 color = MapSecondaryText, style = MaterialTheme.typography.bodySmall)
         }
-        if (results.isEmpty() && details != null) {
+        if (results.isEmpty() && details != null && matches != null) {
             Text("Ничего не найдено. Попробуйте другое название.",
                 Modifier.padding(24.dp), color = MapSecondaryText)
         } else {

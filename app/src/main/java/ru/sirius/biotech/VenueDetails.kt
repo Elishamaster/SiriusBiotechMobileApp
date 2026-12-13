@@ -17,13 +17,15 @@ internal data class VenueDetails(
     val plan: ImageBitmap? = null,
 ) {
     companion object {
+        // The map and navigation engine read the same immutable drawings concurrently.
+        private val placesByFloor = java.util.concurrent.ConcurrentHashMap<Int, List<VenuePlace>>()
+
         fun loadPlaces(assets: AssetManager, floor: VenueFloor): List<VenuePlace> =
-            readPlaces(readDrawing(assets, floor), floor)
+            placesByFloor.computeIfAbsent(floor.level) { readPlaces(readDrawing(assets, floor), floor) }
 
         fun load(assets: AssetManager, floor: VenueFloor): VenueDetails {
-            val json = readDrawing(assets, floor)
-            val markers = readPlaces(json, floor)
-            val segments = json.getJSONArray("walls")
+            val markers = loadPlaces(assets, floor)
+            val segments = readDrawing(assets, floor).getJSONArray("walls")
             val walls = FloatArray(segments.length() * 4)
             for (index in 0 until segments.length()) {
                 val segment = segments.getJSONArray(index)
