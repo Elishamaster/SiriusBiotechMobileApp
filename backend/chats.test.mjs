@@ -54,6 +54,8 @@ test('private chat history persists, paginates, and can be retrieved only by its
   assert.equal((await read(alice, -1)).status, 400);
   assert.equal((await send(alice, alice, 'hello')).status, 404);
   assert.equal((await send(alice, incomplete, 'hello')).status, 404);
+  assert.equal((await read(incomplete)).status, 403);
+  assert.equal((await send(incomplete, alice, 'hello')).status, 403);
   assert.equal((await send(alice, bob, '  ')).status, 400);
   assert.equal((await send(alice, bob, 'x'.repeat(4001))).status, 400);
 

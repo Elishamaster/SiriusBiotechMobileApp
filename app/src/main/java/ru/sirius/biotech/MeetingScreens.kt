@@ -64,6 +64,7 @@ internal fun MeetingDialog(
         loadError = null
         try {
             availability = AccountApi.meetingAvailability(token, person.id)
+            result = availability?.pendingMeeting
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -88,7 +89,7 @@ internal fun MeetingDialog(
             Text(
                 when (saved?.status) {
                     null -> "Запрос на встречу"
-                    MeetingStatus.Pending -> "Заявка отправлена"
+                    MeetingStatus.Pending -> if (saved.outgoing) "Заявка отправлена" else "Входящая заявка"
                     else -> saved.status.label
                 },
                 color = Ink, fontWeight = FontWeight.Bold,
@@ -103,7 +104,8 @@ internal fun MeetingDialog(
                     Text(saved.peerName, color = Ink)
                     Text("${saved.dateTimeLabel} · Стол ${saved.tableId}", color = Teal)
                     if (saved.status == MeetingStatus.Pending) {
-                        Text("Стол забронирован. Участник увидит заявку во входящих.", color = Muted)
+                        Text(if (saved.outgoing) "Заявка ожидает ответа участника."
+                            else "Принять или отклонить заявку можно во входящих.", color = Muted)
                     }
                 } else {
                     val duration = availability?.durationMinutes?.let { " · $it мин" }.orEmpty()

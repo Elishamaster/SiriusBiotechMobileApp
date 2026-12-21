@@ -1,6 +1,10 @@
 param([switch]$ConnectContentPanel)
 
 $ErrorActionPreference = 'Stop'
+if (($ConnectContentPanel -or $env:SIRIUS_CONTENT_ADMIN_CODE) -and
+    [string]::IsNullOrWhiteSpace($env:SIRIUS_CONTENT_BASE_URL)) {
+    throw 'Set SIRIUS_CONTENT_BASE_URL to the HTTPS address of the organizer panel before connecting.'
+}
 $env:NODE_ENV = 'development'
 if (-not $env:HOST) { $env:HOST = '0.0.0.0' }
 if (-not $env:PORT) { $env:PORT = '8080' }

@@ -49,6 +49,11 @@ CREATE TABLE IF NOT EXISTS local_content (
   id TEXT NOT NULL, payload_json TEXT NOT NULL, updated_at TEXT NOT NULL,
   PRIMARY KEY(kind, id)
 );
+CREATE TABLE IF NOT EXISTS program_favorites (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL,
+  PRIMARY KEY(user_id, session_id)
+);
 CREATE TABLE IF NOT EXISTS chat_messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   sender_id TEXT NOT NULL REFERENCES users(id),
@@ -70,6 +75,12 @@ if (!profileColumns.has('avatar_data')) db.exec('ALTER TABLE profiles ADD COLUMN
 if (!profileColumns.has('avatar_mime_type')) db.exec('ALTER TABLE profiles ADD COLUMN avatar_mime_type TEXT');
 if (!profileColumns.has('phone')) db.exec("ALTER TABLE profiles ADD COLUMN phone TEXT NOT NULL DEFAULT ''");
 if (!profileColumns.has('phone_normalized')) db.exec("ALTER TABLE profiles ADD COLUMN phone_normalized TEXT NOT NULL DEFAULT ''");
+for (const column of ['email_visibility', 'phone_visibility']) {
+  if (!profileColumns.has(column)) {
+    db.exec(`ALTER TABLE profiles ADD COLUMN ${column} TEXT NOT NULL DEFAULT 'nobody'
+      CHECK (${column} IN ('everyone', 'meeting', 'nobody'))`);
+  }
+}
 if (profileColumns.has('user_tag')) {
   db.exec('DROP INDEX IF EXISTS idx_profiles_user_tag_unique');
   db.exec('ALTER TABLE profiles DROP COLUMN user_tag');
@@ -87,6 +98,8 @@ const localContentToken = process.env.NODE_ENV === 'development' ? process.env.S
 const remoteContentCacheTtlMs = Math.max(5_000, Number(process.env.SIRIUS_CONTENT_CACHE_TTL_MS) || 30_000);
 let remoteContentCookie = '';
 let remoteContentLogin;
+let panelLoginPausedUntil = 0;
+const manualRefreshInterval = 5_000;
 const remoteContentCache = new Map();
 const remoteContentRequests = new Map();
 function guardLogin(key) { const item = loginAttempts.get(key); if (item?.blockedUntil > Date.now()) fail(429, 'LOGIN_RATE_LIMITED', 'Слишком много попыток входа. Попробуйте позже.'); }
@@ -144,11 +157,19 @@ function validateEmail(email) {
 }
 function allowedEmail(email) {
   const file = process.env.ALLOWED_EMAILS_FILE;
-  if (!file) return process.env.NODE_ENV !== 'production' && process.env.ALLOW_ANY_EMAIL !== 'false';
-  let lines;
-  try { lines = readFileSync(resolve(file), 'utf8').split(/\r?\n/).map(x => x.trim().toLowerCase()).filter(x => x && !x.startsWith('#')); }
-  catch { fail(503, 'ALLOWLIST_UNAVAILABLE', 'Список разрешённых адресов временно недоступен.'); }
-  return lines.includes(email);
+  if (file) {
+    let lines;
+    try { lines = readFileSync(resolve(file), 'utf8').split(/\r?\n/); }
+    catch { fail(503, 'ALLOWLIST_UNAVAILABLE', 'Список разрешённых адресов временно недоступен.'); }
+    if (lines.some(line => !line.trim().startsWith('#') && normalizeEmail(line) === email)) return true;
+  } else if (process.env.NODE_ENV !== 'production' && process.env.ALLOW_ANY_EMAIL !== 'false') {
+    return true;
+  }
+  db.prepare('DELETE FROM sessions WHERE user_id=(SELECT id FROM users WHERE email=?)').run(email);
+  return false;
+}
+function requireAdmission(email) {
+  if (!allowedEmail(email)) fail(403, 'EMAIL_NOT_ALLOWED', 'Адреса нет в списке регистрации. Обратитесь к организатору.');
 }
 async function deliverCode(email, purpose, code) {
   const mailerUrl = process.env.MAILER_URL;
@@ -192,12 +213,15 @@ function newSession(userId) {
     .run(digest(token), userId, Date.now() + 30 * 24 * 60 * 60_000, nowIso());
   return token;
 }
-function getAuth(req) {
+function getAuth(req, { requireProfile = true } = {}) {
   const token = /^Bearer (.+)$/i.exec(req.headers.authorization || '')?.[1];
   if (!token) fail(401, 'AUTH_REQUIRED', 'Войдите в аккаунт.');
-  const row = db.prepare(`SELECT u.id,u.email,u.account_status FROM sessions s JOIN users u ON u.id=s.user_id
+  const row = db.prepare(`SELECT u.id,u.email,u.account_status,p.completed FROM sessions s JOIN users u ON u.id=s.user_id
+    LEFT JOIN profiles p ON p.user_id=u.id
     WHERE s.token_hash=? AND s.expires_at>?`).get(digest(token), Date.now());
   if (!row || row.account_status !== 'active') fail(401, 'SESSION_EXPIRED', 'Сеанс завершён. Войдите снова.');
+  if (!allowedEmail(row.email)) fail(401, 'SESSION_EXPIRED', 'Доступ отозван. Обратитесь к организатору.');
+  if (requireProfile && !row.completed) fail(403, 'PROFILE_REQUIRED', 'Сначала заполните анкету участника.');
   return { ...row, token };
 }
 function bundle(user) {
@@ -209,6 +233,7 @@ function bundle(user) {
       fullName: profile.full_name, organization: profile.organization, positionStatus: profile.position_status,
       category: profile.category, interests: JSON.parse(profile.interests_json), about: profile.about,
       phone: profile.phone,
+      emailVisibility: profile.email_visibility, phoneVisibility: profile.phone_visibility,
       avatarBase64: profile.avatar_data ? Buffer.from(profile.avatar_data).toString('base64') : null,
       avatarMimeType: profile.avatar_mime_type || null
     } : null
@@ -252,6 +277,20 @@ function contentPanelBaseUrl() {
   return `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
 }
 
+function panelConnectionFailed(error) {
+  const code = error.cause?.code;
+  if (typeof code === 'string' && /^[A-Z0-9_]+$/.test(code) && /CERT|TLS|SSL|ISSUER|SELF_SIGNED/.test(code)) {
+    console.error(`Content panel TLS certificate verification failed: ${code}`);
+  }
+  fail(502, 'CONTENT_SOURCE_UNAVAILABLE', 'Панель организатора временно недоступна.');
+}
+
+function panelAuthFailed() {
+  remoteContentCookie = '';
+  panelLoginPausedUntil = Date.now() + 30_000;
+  fail(502, 'CONTENT_SOURCE_AUTH_FAILED', 'Не удалось авторизовать сервер в панели организатора.');
+}
+
 async function loginToContentPanel() {
   if (!remoteContentAdminCode) {
     fail(503, 'CONTENT_SYNC_NOT_CONFIGURED', 'На сервере не настроен доступ к панели организатора.');
@@ -265,17 +304,20 @@ async function loginToContentPanel() {
       headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
       body: JSON.stringify({ code: remoteContentAdminCode })
     });
-  } catch {
-    fail(502, 'CONTENT_SOURCE_UNAVAILABLE', 'Панель организатора временно недоступна.');
+  } catch (error) {
+    panelConnectionFailed(error);
   }
   await response.body?.cancel();
-  if (!response.ok) fail(502, 'CONTENT_SOURCE_AUTH_FAILED', 'Не удалось авторизовать сервер в панели организатора.');
+  if (!response.ok) panelAuthFailed();
   const cookie = response.headers.getSetCookie().map(value => value.split(';', 1)[0]).filter(Boolean).join('; ');
-  if (!cookie) fail(502, 'CONTENT_SOURCE_AUTH_FAILED', 'Панель организатора не выдала серверную сессию.');
+  if (!cookie) panelAuthFailed();
   return cookie;
 }
 
 async function getContentCookie(rejectedCookie) {
+  if (Date.now() < panelLoginPausedUntil) {
+    fail(502, 'CONTENT_SOURCE_AUTH_FAILED', 'Вход в панель временно приостановлен. Повторите позже.');
+  }
   if (remoteContentCookie && remoteContentCookie !== rejectedCookie) return remoteContentCookie;
   remoteContentLogin ??= loginToContentPanel().finally(() => { remoteContentLogin = undefined; });
   remoteContentCookie = await remoteContentLogin;
@@ -415,8 +457,8 @@ async function readRemoteContent(kind, cookie) {
       signal: AbortSignal.timeout(5_000),
       headers: { 'Accept': 'application/json', 'Cookie': cookie }
     });
-  } catch {
-    fail(502, 'CONTENT_SOURCE_UNAVAILABLE', 'Панель организатора временно недоступна.');
+  } catch (error) {
+    panelConnectionFailed(error);
   }
   return response;
 }
@@ -430,6 +472,7 @@ async function loadRemoteContent(kind) {
   }
   if (!response.ok) {
     await response.body?.cancel();
+    if (response.status === 401 || response.status === 403) panelAuthFailed();
     fail(502, 'CONTENT_SOURCE_UNAVAILABLE', 'Не удалось загрузить данные из панели организатора.');
   }
   let payload;
@@ -444,12 +487,29 @@ async function loadRemoteContent(kind) {
 
 function fetchRemoteContent(kind, force) {
   const cached = remoteContentCache.get(kind);
-  if (!force && cached && Date.now() - cached.fetchedAt < remoteContentCacheTtlMs) return cached;
+  const maxAge = force ? manualRefreshInterval : remoteContentCacheTtlMs;
+  if (cached && Date.now() - cached.fetchedAt < maxAge) return cached;
   if (!remoteContentRequests.has(kind)) {
     remoteContentRequests.set(kind, loadRemoteContent(kind).finally(() => remoteContentRequests.delete(kind)));
   }
   return remoteContentRequests.get(kind);
 }
+async function publishedContent(kind, force = false) {
+  if (!remoteContentAdminCode && localContentToken) {
+    const local = listLocalContent(kind);
+    return kind === 'posts'
+      ? { posts: publishedPosts(local), syncedAt: nowIso() }
+      : { sessions: publishedSessions(local, true) };
+  }
+  const result = await fetchRemoteContent(kind, force);
+  return { [kind]: result[kind], syncedAt: result.syncedAt };
+}
+
+function favoriteIds(userId) {
+  return db.prepare('SELECT session_id FROM program_favorites WHERE user_id=? ORDER BY session_id')
+    .all(userId).map(row => row.session_id);
+}
+
 function readProfile(body) {
   const fullName = String(body.fullName || '').trim();
   const organization = String(body.organization || '').trim();
@@ -495,7 +555,7 @@ const server = createServer(async (req, res) => {
       const body = await readJson(req); const email = normalizeEmail(body.email); const password = String(body.password || '');
       validateEmail(email);
       if (password.length < 12 || password.length > 128) fail(400, 'WEAK_PASSWORD', 'Пароль должен содержать от 12 до 128 символов.');
-      if (!allowedEmail(email)) fail(403, 'EMAIL_NOT_ALLOWED', 'Адреса нет в списке регистрации. Обратитесь к организатору.');
+      requireAdmission(email);
       if (db.prepare("SELECT 1 FROM users WHERE email=? AND account_status='active'").get(email)) fail(409, 'ACCOUNT_EXISTS', 'Аккаунт с таким адресом уже существует. Войдите или восстановите пароль.');
       const { salt, hash } = hashPassword(password);
       db.prepare('INSERT INTO pending_registrations(email,password_salt,password_hash,created_at) VALUES(?,?,?,?) ON CONFLICT(email) DO UPDATE SET password_salt=excluded.password_salt,password_hash=excluded.password_hash,created_at=excluded.created_at').run(email, salt, hash, nowIso());
@@ -504,12 +564,15 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === 'POST' && path === '/api/v1/auth/resend-code') {
       const body = await readJson(req); const email = normalizeEmail(body.email); validateEmail(email);
+      requireAdmission(email);
       if (!db.prepare('SELECT 1 FROM pending_registrations WHERE email=?').get(email)) fail(404, 'PENDING_REGISTRATION_NOT_FOUND', 'Начните регистрацию заново.');
       const debugCode = await createChallenge(email, 'verify');
       return send(res, 200, { message: 'Новый код отправлен.', ...(debugCode ? { debugCode } : {}) });
     }
     if (req.method === 'POST' && path === '/api/v1/auth/verify-email') {
-      const body = await readJson(req); const email = normalizeEmail(body.email); validateEmail(email); verifyChallenge(email, 'verify', body.code);
+      const body = await readJson(req); const email = normalizeEmail(body.email); validateEmail(email);
+      requireAdmission(email);
+      verifyChallenge(email, 'verify', body.code);
       const pending = db.prepare('SELECT * FROM pending_registrations WHERE email=?').get(email);
       if (!pending) fail(400, 'REGISTRATION_EXPIRED', 'Регистрация не найдена. Начните заново.');
       const id = randomBytes(16).toString('hex'); const now = nowIso();
@@ -522,6 +585,7 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && path === '/api/v1/auth/login') {
       const body = await readJson(req); const email = normalizeEmail(body.email); const password = String(body.password || ''); validateEmail(email);
       const attemptKey = (req.socket.remoteAddress || 'unknown') + '|' + email; guardLogin(attemptKey);
+      requireAdmission(email);
       const user = db.prepare('SELECT * FROM users WHERE email=?').get(email);
       if (!user || user.account_status !== 'active' || !passwordMatches(password, user.password_salt, user.password_hash)) { recordLoginFailure(attemptKey); fail(401, 'INVALID_CREDENTIALS', 'Не удалось войти. Проверьте почту и пароль.'); }
       clearLoginFailures(attemptKey);
@@ -531,13 +595,14 @@ const server = createServer(async (req, res) => {
       const body = await readJson(req); const email = normalizeEmail(body.email); validateEmail(email);
       const user = db.prepare("SELECT 1 FROM users WHERE email=? AND account_status='active'").get(email);
       let debugCode;
-      if (user) debugCode = await createChallenge(email, 'reset');
+      if (user && allowedEmail(email)) debugCode = await createChallenge(email, 'reset');
       return send(res, 200, { message: 'Если адрес зарегистрирован, код восстановления отправлен.', ...(debugCode ? { debugCode } : {}) });
     }
     if (req.method === 'POST' && path === '/api/v1/auth/reset/confirm') {
       const body = await readJson(req); const email = normalizeEmail(body.email); validateEmail(email);
       const password = String(body.newPassword || '');
       if (password.length < 12 || password.length > 128) fail(400, 'WEAK_PASSWORD', 'Пароль должен содержать от 12 до 128 символов.');
+      requireAdmission(email);
       verifyChallenge(email, 'reset', body.code);
       const user = db.prepare("SELECT id FROM users WHERE email=? AND account_status='active'").get(email);
       if (!user) fail(400, 'RESET_NOT_AVAILABLE', 'Восстановление сейчас недоступно.');
@@ -564,6 +629,23 @@ const server = createServer(async (req, res) => {
           avatarMimeType: person.avatar_mime_type || null
         })
       })) });
+    }
+
+    const contactRoute = /^\/api\/v1\/participants\/([a-f0-9]{32})\/contacts$/.exec(path);
+    if (req.method === 'GET' && contactRoute) {
+      const { id } = getAuth(req);
+      const peerId = contactRoute[1];
+      const peer = db.prepare(`SELECT u.email,p.phone,p.email_visibility,p.phone_visibility,
+        EXISTS(SELECT 1 FROM meetings m WHERE m.status='confirmed' AND
+          ((m.requester_id=? AND m.recipient_id=u.id) OR (m.recipient_id=? AND m.requester_id=u.id))) AS confirmed
+        FROM users u JOIN profiles p ON p.user_id=u.id
+        WHERE u.id=? AND u.id<>? AND u.account_status='active' AND p.completed=1`).get(id, id, peerId, id);
+      if (!peer) fail(404, 'PARTICIPANT_NOT_FOUND', 'Участник недоступен.');
+      const visible = rule => rule === 'everyone' || (rule === 'meeting' && peer.confirmed);
+      return send(res, 200, {
+        ...(visible(peer.email_visibility) ? { email: peer.email } : {}),
+        ...(peer.phone && visible(peer.phone_visibility) ? { phone: peer.phone } : {}),
+      });
     }
 
     const avatarRoute = /^\/api\/v1\/participants\/([a-f0-9]{32})\/avatar$/.exec(path);
@@ -641,14 +723,29 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && ['/api/v1/news', '/api/v1/program'].includes(path)) {
       getAuth(req);
       const kind = path === '/api/v1/news' ? 'posts' : 'sessions';
-      if (!remoteContentAdminCode && localContentToken) {
-        const local = listLocalContent(kind);
-        return send(res, 200, kind === 'posts'
-          ? { posts: publishedPosts(local), syncedAt: nowIso() }
-          : { sessions: publishedSessions(local, true) });
+      const content = await publishedContent(kind, url.searchParams.get('refresh') === '1');
+      if (kind === 'posts') return send(res, 200, content);
+      // The panel cache is shared. Only attach bookmarks to this participant's response.
+      const { id } = getAuth(req);
+      return send(res, 200, { ...content, favoriteSessionIds: favoriteIds(id) });
+    }
+
+    if (path === '/api/v1/users/me/favorites' && ['PUT', 'DELETE'].includes(req.method)) {
+      const { id } = getAuth(req);
+      const sessionId = url.searchParams.get('sessionId')?.trim();
+      if (!sessionId) fail(400, 'INVALID_SESSION_ID', 'Укажите сессию программы.');
+      if (req.method === 'PUT') {
+        const { sessions } = await publishedContent('sessions');
+        if (!sessions.some(session => session.id === sessionId)) {
+          fail(404, 'SESSION_NOT_FOUND', 'Сессия недоступна. Обновите программу.');
+        }
+        getAuth(req);
+        db.prepare('INSERT INTO program_favorites(user_id, session_id) VALUES(?,?) ON CONFLICT DO NOTHING')
+          .run(id, sessionId);
+      } else {
+        db.prepare('DELETE FROM program_favorites WHERE user_id=? AND session_id=?').run(id, sessionId);
       }
-      const result = await fetchRemoteContent(kind, url.searchParams.get('refresh') === '1');
-      return send(res, 200, { [kind]: result[kind], syncedAt: result.syncedAt });
+      return send(res, 200, { favoriteSessionIds: favoriteIds(id) });
     }
 
     if (req.method === 'POST' && path === '/api/v1/venue/route') {
@@ -658,8 +755,19 @@ const server = createServer(async (req, res) => {
       return send(res, 200, result);
     }
 
+    if (req.method === 'PUT' && path === '/api/v1/users/me/contact-visibility') {
+      const body = await readJson(req, 1024);
+      const { id } = getAuth(req);
+      const options = ['everyone', 'meeting', 'nobody'];
+      if (!options.includes(body?.emailVisibility) || !options.includes(body?.phoneVisibility)) {
+        fail(400, 'INVALID_VISIBILITY', 'Выберите видимость для почты и телефона.');
+      }
+      db.prepare('UPDATE profiles SET email_visibility=?,phone_visibility=?,updated_at=? WHERE user_id=?')
+        .run(body.emailVisibility, body.phoneVisibility, nowIso(), id);
+      return send(res, 200, { emailVisibility: body.emailVisibility, phoneVisibility: body.phoneVisibility });
+    }
     if (path.startsWith('/api/v1/users/me')) {
-      const auth = getAuth(req);
+      const auth = getAuth(req, { requireProfile: false });
       if (req.method === 'GET' && path === '/api/v1/users/me') return send(res, 200, { user: bundle(db.prepare('SELECT * FROM users WHERE id=?').get(auth.id)) });
       if (req.method === 'PUT' && path === '/api/v1/users/me/profile') {
         const profile = readProfile(await readJson(req, 768 * 1024)); const now = nowIso();
@@ -685,6 +793,7 @@ const server = createServer(async (req, res) => {
         db.exec('BEGIN IMMEDIATE');
         try {
           meetings.cancelForDeletedAccount(auth.id, now);
+          db.prepare('DELETE FROM program_favorites WHERE user_id=?').run(auth.id);
           db.prepare('DELETE FROM email_challenges WHERE email=?').run(auth.email);
           db.prepare('DELETE FROM pending_registrations WHERE email=?').run(auth.email);
           db.prepare("UPDATE users SET email=?,account_status='deleted',updated_at=? WHERE id=?").run(replacementEmail, now, auth.id);
@@ -699,7 +808,8 @@ const server = createServer(async (req, res) => {
       }
     }
     if (req.method === 'POST' && path === '/api/v1/auth/logout') {
-      const auth = getAuth(req); db.prepare('DELETE FROM sessions WHERE token_hash=?').run(digest(auth.token));
+      const auth = getAuth(req, { requireProfile: false });
+      db.prepare('DELETE FROM sessions WHERE token_hash=?').run(digest(auth.token));
       return send(res, 200, { message: 'Сеанс завершён.' });
     }
     fail(404, 'NOT_FOUND', 'Метод не найден.');

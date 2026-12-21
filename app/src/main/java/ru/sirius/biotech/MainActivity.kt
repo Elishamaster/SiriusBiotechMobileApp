@@ -1,6 +1,7 @@
 package ru.sirius.biotech
 
 import android.os.Bundle
+import androidx.activity.compose.BackHandler
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.core.tween
@@ -11,6 +12,7 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -26,6 +28,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -41,6 +44,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -72,11 +77,19 @@ private val people = listOf(
 private enum class RefreshState { Idle, Background, Manual }
 
 @Composable
-internal fun MainExperience(account: AccountSession, onLogout: () -> Unit, onEditProfile: () -> Unit, onDeleteAccount: () -> Unit) {
+internal fun MainExperience(
+    account: AccountSession,
+    onLogout: () -> Unit,
+    onEditProfile: () -> Unit,
+    onVisibilitySaved: suspend (AccountSession) -> Unit,
+    onDeleteAccount: () -> Unit,
+) {
     val pager = rememberPagerState { MainTab.entries.size }
     var notificationsOpen by remember { mutableStateOf(false) }
     var selectedPerson by remember { mutableStateOf<Person?>(null) }
     var profileOpen by remember { mutableStateOf(false) }
+    var savingVisibility by remember(account.id) { mutableStateOf(false) }
+    var visibilityError by remember(account.id) { mutableStateOf<String?>(null) }
     var chatWith by remember(account.id) { mutableStateOf<ChatPeer?>(null) }
     var meetingPerson by remember(account.id) { mutableStateOf<Person?>(null) }
     var meetingSection by rememberSaveable(account.id) { mutableStateOf(MeetingSection.Incoming) }
@@ -86,11 +99,13 @@ internal fun MainExperience(account: AccountSession, onLogout: () -> Unit, onEdi
     var catalogRefresh by remember(account.token) { mutableStateOf(RefreshState.Idle) }
     var selectedProgramDate by rememberSaveable(account.id) { mutableStateOf<String?>(null) }
     var onlySaved by remember { mutableStateOf(false) }
-    var savedTalks by remember(account.id) { mutableStateOf(emptySet<String>()) }
+    val context = LocalContext.current
+    val programLock = remember(account.token) { Mutex() }
+    var savingFavorite by remember(account.token) { mutableStateOf(false) }
+    var savedTalks by remember(account.token) { mutableStateOf(emptySet<String>()) }
     var programSessions by remember(account.token) { mutableStateOf<List<ProgramSession>?>(null) }
     var programError by remember(account.token) { mutableStateOf<String?>(null) }
     var programRefresh by remember(account.token) { mutableStateOf(RefreshState.Idle) }
-    val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val chats = remember(account.id, account.token) { ChatRepository(context, account) }
     var chatSyncError by remember(chats) { mutableStateOf<String?>(null) }
@@ -99,6 +114,25 @@ internal fun MainExperience(account: AccountSession, onLogout: () -> Unit, onEdi
     var newsRefresh by remember(account.token) { mutableStateOf(RefreshState.Idle) }
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
+
+    fun changeVisibility(email: ContactVisibility, phone: ContactVisibility) {
+        if (savingVisibility || (email == account.emailVisibility && phone == account.phoneVisibility)) return
+        savingVisibility = true
+        visibilityError = null
+        scope.launch {
+            try {
+                AccountApi.saveVisibility(account.token, email, phone)
+                onVisibilitySaved(account.copy(emailVisibility = email, phoneVisibility = phone))
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if ((error as? ApiException)?.status == 401) onLogout()
+                else visibilityError = "Не удалось сохранить видимость контактов. Повторите выбор."
+            } finally {
+                savingVisibility = false
+            }
+        }
+    }
 
     fun selectTab(tab: MainTab) {
         notificationsOpen = false
@@ -116,7 +150,8 @@ internal fun MainExperience(account: AccountSession, onLogout: () -> Unit, onEdi
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            newsError = (error as? ApiException)?.message ?: "Не удалось обновить новости."
+            if ((error as? ApiException)?.status == 401) onLogout()
+            else newsError = (error as? ApiException)?.message ?: "Не удалось обновить новости."
         } finally {
             newsRefresh = RefreshState.Idle
         }
@@ -126,14 +161,40 @@ internal fun MainExperience(account: AccountSession, onLogout: () -> Unit, onEdi
         if (programRefresh != RefreshState.Idle) return
         programRefresh = if (force) RefreshState.Manual else RefreshState.Background
         try {
-            programSessions = AccountApi.program(account.token, force)
-            programError = null
+            programLock.withLock {
+                val program = AccountApi.program(account.token, force)
+                programSessions = program.sessions
+                savedTalks = program.favoriteIds
+                programError = null
+            }
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            programError = (error as? ApiException)?.message ?: "Не удалось обновить программу."
+            if ((error as? ApiException)?.status == 401) onLogout()
+            else programError = (error as? ApiException)?.message ?: "Не удалось обновить программу."
         } finally {
             programRefresh = RefreshState.Idle
+        }
+    }
+
+    fun toggleFavorite(id: String) {
+        if (savingFavorite) return
+        val save = id !in savedTalks
+        savingFavorite = true
+        scope.launch {
+            try {
+                programLock.withLock {
+                    savedTalks = AccountApi.setFavorite(account.token, id, save)
+                    programError = null
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if ((error as? ApiException)?.status == 401) onLogout()
+                else programError = (error as? ApiException)?.message ?: "Не удалось изменить избранное. Повторите попытку."
+            } finally {
+                savingFavorite = false
+            }
         }
     }
 
@@ -146,7 +207,8 @@ internal fun MainExperience(account: AccountSession, onLogout: () -> Unit, onEdi
             catalogError = null
         } catch (error: CancellationException) {
             throw error
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            if ((error as? ApiException)?.status == 401) return onLogout()
             if (catalog == null) catalog = ParticipantCatalog(people)
             catalogError = "Не удалось обновить список участников. Потяните вниз, чтобы повторить."
         } finally {
@@ -201,7 +263,10 @@ internal fun MainExperience(account: AccountSession, onLogout: () -> Unit, onEdi
         }
     }) { padding ->
         when {
-            profileOpen -> ProfileScreen(account = account, onBack = { profileOpen = false }, onLogout = onLogout, onEditProfile = onEditProfile, onDeleteAccount = onDeleteAccount)
+            profileOpen -> ProfileScreen(
+                account, onBack = { profileOpen = false }, onLogout, onEditProfile, onDeleteAccount,
+                savingVisibility, visibilityError, ::changeVisibility,
+            )
             chatWith != null -> {
                 val peer = chatWith!!
                 key(peer.id) {
@@ -211,7 +276,7 @@ internal fun MainExperience(account: AccountSession, onLogout: () -> Unit, onEdi
             selectedPerson != null -> {
                 val person = selectedPerson!!
                 val peer = ChatPeer.fromPerson(person)
-                PersonScreen(person, onBack = { selectedPerson = null },
+                PersonScreen(person, account.token, onBack = { selectedPerson = null },
                     onMeet = if (meetingParticipantId.matches(person.id)) ({ meetingPerson = person }) else null,
                     onChat = peer?.let { { chatWith = it } })
             }
@@ -254,7 +319,8 @@ internal fun MainExperience(account: AccountSession, onLogout: () -> Unit, onEdi
                             onlySaved = onlySaved,
                             onSavedOnly = { onlySaved = it },
                             saved = savedTalks,
-                            onToggleSaved = { id -> savedTalks = if (id in savedTalks) savedTalks - id else savedTalks + id },
+                            savingFavorite = savingFavorite,
+                            onToggleSaved = ::toggleFavorite,
                             loading = programSessions == null && programError == null,
                             error = programError,
                             refresh = programRefresh,
@@ -454,13 +520,14 @@ private fun RefreshableList(
     }
 }
 
-@Composable private fun PersonScreen(person: Person, onBack: () -> Unit, onMeet: (() -> Unit)?, onChat: (() -> Unit)?) {
-    Column(Modifier.fillMaxSize().background(Canvas)) {
+@Composable private fun PersonScreen(person: Person, token: String, onBack: () -> Unit, onMeet: (() -> Unit)?, onChat: (() -> Unit)?) {
+    BackHandler(onBack = onBack)
+    Column(Modifier.fillMaxSize().background(Canvas).safeDrawingPadding()) {
         Row(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Назад", tint = Ink) }; Text("Профиль участника", fontWeight = FontWeight.SemiBold, color = Ink, fontSize = 17.sp) }
         Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Card(shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.fillMaxWidth().padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally) { UserAvatar(person.avatarBytes, person.initials, 82, remoteId = person.id.takeIf { person.hasRemoteAvatar }); Spacer(Modifier.height(14.dp)); Text(person.name, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = Ink); Text(person.title, color = Muted, fontSize = 14.sp); Text(person.org, color = Teal, fontSize = 14.sp, fontWeight = FontWeight.SemiBold); Spacer(Modifier.height(12.dp)); Tag(person.category) } }
             Card(shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.padding(18.dp)) { Text("О себе", fontWeight = FontWeight.Bold, fontSize = 17.sp, color = Ink); Spacer(Modifier.height(8.dp)); Text(person.about.ifBlank { "Описание не указано" }, color = Color(0xFF53636D), fontSize = 14.sp, lineHeight = 21.sp); if (person.tags.isNotEmpty()) { Spacer(Modifier.height(16.dp)); Text("Интересы", fontWeight = FontWeight.Bold, color = Ink); Row(Modifier.padding(top = 9.dp), horizontalArrangement = Arrangement.spacedBy(7.dp)) { person.tags.forEach { Tag(it) } } } } }
-            Card(shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.padding(18.dp)) { Text("Контакты", fontWeight = FontWeight.Bold, color = Ink); Text("Контактные данные откроются после принятия встречи", Modifier.padding(top = 8.dp), color = Muted, fontSize = 12.sp) } }
+            if (meetingParticipantId.matches(person.id)) ParticipantContacts(token, person.id)
             if (onMeet != null || onChat != null) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (onMeet != null) Button(onClick = onMeet, modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp)) {
@@ -488,6 +555,7 @@ private val programHeadingFormat = DateTimeFormatter.ofPattern("d MMMM yyyy · E
     onlySaved: Boolean,
     onSavedOnly: (Boolean) -> Unit,
     saved: Set<String>,
+    savingFavorite: Boolean,
     onToggleSaved: (String) -> Unit,
     loading: Boolean,
     error: String?,
@@ -535,7 +603,7 @@ private val programHeadingFormat = DateTimeFormatter.ofPattern("d MMMM yyyy · E
             }
             if (error != null) item { ContentError(error) }
             items(list, key = { it.id }) { session ->
-                ProgramSessionCard(session, session.id in saved) { onToggleSaved(session.id) }
+                ProgramSessionCard(session, session.id in saved, !savingFavorite) { onToggleSaved(session.id) }
             }
             if (!loading && error == null && list.isEmpty()) item {
                 if (onlySaved && activeDate != null) {
@@ -549,7 +617,7 @@ private val programHeadingFormat = DateTimeFormatter.ofPattern("d MMMM yyyy · E
     }
 }
 
-@Composable private fun ProgramSessionCard(session: ProgramSession, saved: Boolean, onSave: () -> Unit) {
+@Composable private fun ProgramSessionCard(session: ProgramSession, saved: Boolean, enabled: Boolean, onSave: () -> Unit) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     Card(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp),
@@ -571,7 +639,7 @@ private val programHeadingFormat = DateTimeFormatter.ofPattern("d MMMM yyyy · E
                     Text(session.speakers, color = Muted, fontSize = 12.sp)
                 }
             }
-            IconButton(onClick = onSave) {
+            IconButton(onClick = onSave, enabled = enabled) {
                 Icon(
                     if (saved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
                     if (saved) "Убрать из избранного" else "Добавить в избранное",
@@ -583,15 +651,79 @@ private val programHeadingFormat = DateTimeFormatter.ofPattern("d MMMM yyyy · E
 }
 
 
-@Composable private fun ProfileScreen(account: AccountSession, onBack: () -> Unit, onLogout: () -> Unit, onEditProfile: () -> Unit, onDeleteAccount: () -> Unit) {
-    var visibility by remember { mutableStateOf("После принятия встречи") }
+@Composable
+private fun ParticipantContacts(token: String, peerId: String) {
+    var details by remember(token, peerId) { mutableStateOf("Загрузка…") }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(token, peerId, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            details = "Загрузка…"
+            details = try {
+                AccountApi.contacts(token, peerId).joinToString("\n").ifBlank { "Нет доступных контактов" }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                "Не удалось загрузить контакты"
+            }
+        }
+    }
+    Card(shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
+        Column(Modifier.fillMaxWidth().padding(18.dp)) {
+            Text("Контакты", fontWeight = FontWeight.Bold, color = Ink)
+            Text(details, Modifier.padding(top = 8.dp), color = Muted, fontSize = 13.sp)
+        }
+    }
+}
+
+@Composable
+private fun VisibilityOptions(
+    title: String, selected: ContactVisibility, enabled: Boolean, onSelect: (ContactVisibility) -> Unit,
+) {
+    Text(title, fontWeight = FontWeight.SemiBold, color = Ink, modifier = Modifier.padding(top = 12.dp))
+    ContactVisibility.entries.forEach { option ->
+        Row(
+            Modifier.fillMaxWidth().selectable(selected == option, enabled, Role.RadioButton) { onSelect(option) }
+                .heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            RadioButton(selected == option, onClick = null, enabled = enabled, modifier = Modifier.padding(horizontal = 12.dp))
+            Text(option.label, color = Ink, fontSize = 14.sp)
+        }
+    }
+}
+
+@Composable
+private fun ProfileScreen(
+    account: AccountSession,
+    onBack: () -> Unit,
+    onLogout: () -> Unit,
+    onEditProfile: () -> Unit,
+    onDeleteAccount: () -> Unit,
+    saving: Boolean,
+    error: String?,
+    onChange: (ContactVisibility, ContactVisibility) -> Unit,
+) {
+    BackHandler(onBack = onBack)
     var confirmDelete by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxSize().background(Canvas)) {
+    Column(Modifier.fillMaxSize().background(Canvas).safeDrawingPadding()) {
         Row(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Назад", tint = Ink) }; Text("Мой профиль", fontWeight = FontWeight.SemiBold, color = Ink, fontSize = 17.sp); Spacer(Modifier.weight(1f)); TextButton(onClick = onEditProfile) { Text("Изменить анкету") } }
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Card(shape = RoundedCornerShape(22.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Row(Modifier.fillMaxWidth().padding(18.dp), verticalAlignment = Alignment.CenterVertically) { UserAvatar(account.avatarBytes, account.fullName.split(" ").mapNotNull { it.firstOrNull()?.toString() }.take(2).joinToString(""), 64); Column(Modifier.padding(start = 14.dp).weight(1f)) { Text(account.fullName, fontWeight = FontWeight.Bold, color = Ink, fontSize = 18.sp); Text(account.positionStatus, color = Muted, fontSize = 13.sp); Text(account.organization, color = Teal, fontSize = 12.sp) } } }
             Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.fillMaxWidth().padding(17.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) { Text("Информация", fontWeight = FontWeight.Bold, color = Ink, fontSize = 16.sp); ProfileField("Категория", account.category); ProfileField("Интересы", account.interests.joinToString(" · ").ifBlank { "Не указаны" }); ProfileField("О себе", account.about.ifBlank { "Не указано" }) } }
-            Card(shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.padding(17.dp)) { Text("Кто видит мои контакты", fontWeight = FontWeight.Bold, color = Ink); Spacer(Modifier.height(8.dp)); listOf("Все участники", "После принятия встречи", "Никто").forEach { option -> Row(Modifier.fillMaxWidth().clickable { visibility = option }.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) { RadioButton(visibility == option, onClick = { visibility = option }, colors = RadioButtonDefaults.colors(selectedColor = Teal)); Text(option, color = Ink, fontSize = 13.sp) } }; Text("Контактные данные откроются только в выбранном режиме.", color = Muted, fontSize = 11.sp) } }
+            Card(shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                Column(Modifier.padding(17.dp)) {
+                    Text("Кто видит мои контакты", fontWeight = FontWeight.Bold, color = Ink)
+                    if (saving) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    if (error != null) Text(error, color = MaterialTheme.colorScheme.error)
+                    VisibilityOptions("Электронная почта", account.emailVisibility, !saving) {
+                        onChange(it, account.phoneVisibility)
+                    }
+                    HorizontalDivider()
+                    VisibilityOptions("Телефон", account.phoneVisibility, !saving) {
+                        onChange(account.emailVisibility, it)
+                    }
+                }
+            }
             Card(shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.padding(17.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) { Text("Настройки", fontWeight = FontWeight.Bold, color = Ink); SettingsRow(Icons.Default.NotificationsNone, "Уведомления"); SettingsRow(Icons.Default.Security, "Конфиденциальность"); SettingsRow(Icons.Default.HelpOutline, "Помощь и поддержка"); Text(account.email, color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp)); OutlinedButton(onClick = onLogout, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) { Text("Выйти из аккаунта") }; TextButton(onClick = { confirmDelete = true }, modifier = Modifier.fillMaxWidth()) { Text("Удалить аккаунт", color = Color(0xFFB2473E)) } } }
         }
         if (confirmDelete) AlertDialog(

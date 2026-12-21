@@ -2,18 +2,21 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 
-test('lazy avatars preserve catalog visibility, authentication and the legacy response', { timeout: 15000 }, async t => {
+async function startBackend(t, allowedEmail) {
   const dir = mkdtempSync(join(tmpdir(), 'sirius-catalog-'));
   const path = join(dir, 'test.sqlite');
+  const allowlist = join(dir, 'emails.txt');
+  if (allowedEmail) writeFileSync(allowlist, allowedEmail);
   const server = spawn(process.execPath, ['server.mjs'], {
     cwd: import.meta.dirname, windowsHide: true,
-    env: { HOST: '127.0.0.1', PORT: '0', SIRIUS_DB_PATH: path },
+    env: { HOST: '127.0.0.1', PORT: '0', SIRIUS_DB_PATH: path,
+      ...(allowedEmail ? { ALLOWED_EMAILS_FILE: allowlist } : {}) },
   });
   t.after(async () => {
     if (server.exitCode === null && server.signalCode === null) {
@@ -25,7 +28,33 @@ test('lazy avatars preserve catalog visibility, authentication and the legacy re
   });
   const [line] = await once(server.stdout, 'data');
   const base = line.toString().match(/http:\/\/localhost:(\d+)/)[1];
-  const url = `http://127.0.0.1:${base}/api/v1/participants`;
+  return { url: `http://127.0.0.1:${base}/api/v1`, path, allowlist };
+}
+
+test('revoking admission invalidates all sessions and prevents new ones', { timeout: 15000 }, async t => {
+  const email = 'revocation@example.test';
+  const { url, allowlist } = await startBackend(t, email);
+  const post = (route, body) => fetch(url + '/auth/' + route, { method: 'POST', body: JSON.stringify(body) });
+  const credentials = { email, password: 'test-password-123' };
+  const { debugCode } = await (await post('register', credentials)).json();
+  const first = await (await post('verify-email', { email, code: debugCode })).json();
+  const second = await (await post('login', credentials)).json();
+  const get = (session, path) => fetch(url + path, { headers: { Authorization: 'Bearer ' + session.token } });
+  assert.equal((await get(first, '/users/me')).status, 200);
+  assert.equal((await get(second, '/users/me')).status, 200);
+  assert.equal((await get(first, '/participants')).status, 403);
+  assert.equal((await get(first, '/participants/' + 'b'.repeat(32) + '/avatar')).status, 403);
+  writeFileSync(allowlist, '');
+  assert.equal((await get(first, '/users/me')).status, 401);
+  assert.equal((await post('login', credentials)).status, 403);
+  writeFileSync(allowlist, email);
+  assert.equal((await get(second, '/users/me')).status, 401);
+  assert.equal((await post('login', credentials)).status, 200);
+});
+
+test('lazy avatars preserve catalog visibility, authentication and the legacy response', { timeout: 15000 }, async t => {
+  const { url: base, path } = await startBackend(t);
+  const url = base + '/participants';
   const db = new DatabaseSync(path);
   const jpeg = Buffer.from([255, 216, 255, 217]);
   const [me, visible, missing, incomplete, deleted] = ['a', 'b', 'c', 'd', 'e'].map(c => c.repeat(32));

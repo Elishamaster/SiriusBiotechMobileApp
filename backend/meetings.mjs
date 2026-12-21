@@ -57,6 +57,10 @@ export function createMeetingService(db, fail) {
   const findMeeting = db.prepare(`${selectMeetings} WHERE m.id=? AND (m.requester_id=? OR m.recipient_id=?)`);
   const listMeetings = db.prepare(`${selectMeetings} WHERE m.requester_id=? OR m.recipient_id=? ORDER BY m.starts_at, m.id`);
   const findRetry = db.prepare('SELECT * FROM meetings WHERE requester_id=? AND client_id=?');
+  const pendingPair = db.prepare(`${selectMeetings}
+    WHERE m.status='pending' AND m.starts_at>? AND
+      ((m.requester_id=? AND m.recipient_id=?) OR (m.requester_id=? AND m.recipient_id=?))
+    ORDER BY m.starts_at,m.id LIMIT 1`);
   const findSlot = db.prepare(`SELECT table_id, requester_id, recipient_id FROM meetings WHERE starts_at=? AND ${active}`);
   const findRange = db.prepare(`SELECT starts_at, table_id, requester_id, recipient_id FROM meetings
     WHERE starts_at BETWEEN ? AND ? AND ${active}`);
@@ -83,8 +87,8 @@ export function createMeetingService(db, fail) {
     const availableDates = dates ?? (production ? [] : Array.from({ length: 7 }, (_, index) =>
       moscowDate.format(now + index * dayDuration)));
     return availableDates.flatMap(date => {
-      const opening = Date.parse(`${date}T10:00:00+03:00`);
-      return Array.from({ length: 16 }, (_, index) => opening + index * slotDuration)
+      const opening = Date.parse(`${date}T09:00:00+03:00`);
+      return Array.from({ length: 20 }, (_, index) => opening + index * slotDuration)
         .filter(time => time > now)
         .map(time => new Date(time).toISOString());
     });
@@ -99,6 +103,12 @@ export function createMeetingService(db, fail) {
 
   function participantBusy(rows, id, peerId) {
     return rows.some(row => [row.requester_id, row.recipient_id].some(person => person === id || person === peerId));
+  }
+
+  function pendingMeeting(id, peerId) {
+    const now = new Date().toISOString();
+    const row = pendingPair.get(id, now, id, peerId, peerId, id);
+    return row && meeting(row, id, now);
   }
 
   function meeting(row, id, now = new Date().toISOString()) {
@@ -128,7 +138,7 @@ export function createMeetingService(db, fail) {
         const freeTables = tables.filter(table => !rows.some(row => row.table_id === table));
         return freeTables.length ? [{ startsAt, tables: freeTables }] : [];
       });
-      return { slots, durationMinutes: slotMinutes };
+      return { slots, durationMinutes: slotMinutes, pendingMeeting: pendingMeeting(id, peerId) };
     },
 
     list(id) {
@@ -154,6 +164,8 @@ export function createMeetingService(db, fail) {
           return { created: false, meeting: meeting(findMeeting.get(id, existing.id, id, id), id) };
         }
         checkParticipants(id, peerId);
+        const pending = pendingMeeting(id, peerId);
+        if (pending) return { created: false, meeting: pending };
         if (!tables.includes(tableId) || !futureSlots(Date.now()).includes(startsAt)) {
           fail(409, 'MEETING_SLOT_UNAVAILABLE', 'Это время или стол уже недоступны. Выберите другой вариант.');
         }

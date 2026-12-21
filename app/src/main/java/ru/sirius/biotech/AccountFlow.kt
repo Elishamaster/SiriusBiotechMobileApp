@@ -75,6 +75,16 @@ private val accountCategories = listOf(
     "Сотрудник коммерческой организации или НКО", "Спикер", "Партнёр", "Организатор"
 )
 
+enum class ContactVisibility(val value: String, val label: String) {
+    Everyone("everyone", "Все участники"),
+    Meeting("meeting", "После принятия встречи"),
+    Nobody("nobody", "Никто");
+
+    companion object {
+        fun parse(value: String?) = entries.firstOrNull { it.value == value } ?: Nobody
+    }
+}
+
 data class AccountSession(
     val id: String,
     val email: String,
@@ -86,11 +96,14 @@ data class AccountSession(
     val interests: List<String> = emptyList(),
     val about: String = "",
     val phone: String = "",
+    val emailVisibility: ContactVisibility = ContactVisibility.Nobody,
+    val phoneVisibility: ContactVisibility = ContactVisibility.Nobody,
     val profileComplete: Boolean = false,
     val avatarBytes: ByteArray? = null
 )
 internal data class CodeResponse(val message: String, val debugCode: String?)
 internal class ApiException(val status: Int, message: String) : Exception(message)
+internal data class Program(val sessions: List<ProgramSession>, val favoriteIds: Set<String>)
 internal data class ProgramSession(
     val id: String,
     val date: LocalDate,
@@ -119,6 +132,7 @@ private object SessionStore {
             .put("fullName", account.fullName).put("organization", account.organization)
             .put("positionStatus", account.positionStatus).put("category", account.category)
             .put("interests", JSONArray(account.interests)).put("about", account.about).put("phone", account.phone)
+            .put("emailVisibility", account.emailVisibility.value).put("phoneVisibility", account.phoneVisibility.value)
         val user = JSONObject().put("id", account.id).put("email", account.email)
             .put("profileComplete", account.profileComplete).put("profile", profile)
         val payload = JSONObject().put("token", account.token).put("user", user)
@@ -183,6 +197,8 @@ internal object AccountApi {
             interests = profile?.optJSONArray("interests")?.let { array -> (0 until array.length()).map { array.optString(it) } }.orEmpty(),
             about = profile?.optString("about").orEmpty(), profileComplete = user.optBoolean("profileComplete"),
             phone = profile?.optString("phone").orEmpty(),
+            emailVisibility = ContactVisibility.parse(profile?.optString("emailVisibility")),
+            phoneVisibility = ContactVisibility.parse(profile?.optString("phoneVisibility")),
             avatarBytes = profile?.takeUnless { it.isNull("avatarBase64") }?.optString("avatarBase64")
                 ?.takeIf(String::isNotBlank)?.let { Base64.decode(it, Base64.DEFAULT) }
         )
@@ -237,7 +253,7 @@ internal object AccountApi {
             val tables = row.getJSONArray("tables")
             MeetingSlot(row.getString("startsAt"), List(tables.length()) { tables.getString(it) })
         }
-        MeetingAvailability(slots, result.getInt("durationMinutes"))
+        MeetingAvailability(slots, result.getInt("durationMinutes"), result.optJSONObject("pendingMeeting")?.let { Meeting.fromJson(it) })
     }
 
     suspend fun createMeeting(
@@ -332,10 +348,21 @@ internal object AccountApi {
         }
     }
 
-    suspend fun program(token: String, forceRefresh: Boolean = false): List<ProgramSession> = withContext(Dispatchers.Default) {
+    private fun favoriteIds(response: JSONObject): Set<String> {
+        val ids = response.optJSONArray("favoriteSessionIds") ?: return emptySet()
+        return buildSet { for (index in 0 until ids.length()) add(ids.getString(index)) }
+    }
+
+    suspend fun setFavorite(token: String, id: String, saved: Boolean): Set<String> {
+        val path = "api/v1/users/me/favorites?sessionId=${Uri.encode(id)}"
+        return favoriteIds(request(path, if (saved) "PUT" else "DELETE", token = token, responseTimeout = 22_000))
+    }
+
+    suspend fun program(token: String, forceRefresh: Boolean = false): Program = withContext(Dispatchers.Default) {
         val suffix = if (forceRefresh) "?refresh=1" else ""
-        val rows = request("api/v1/program$suffix", token = token, responseTimeout = 22_000).getJSONArray("sessions")
-        (0 until rows.length()).mapNotNull { index ->
+        val response = request("api/v1/program$suffix", token = token, responseTimeout = 22_000)
+        val rows = response.getJSONArray("sessions")
+        val sessions = (0 until rows.length()).mapNotNull { index ->
             val row = rows.optJSONObject(index) ?: return@mapNotNull null
             val date = runCatching { LocalDate.parse(row.optString("date")) }.getOrNull() ?: return@mapNotNull null
             val title = row.optString("title").trim()
@@ -354,6 +381,7 @@ internal object AccountApi {
         }.distinctBy(ProgramSession::id).sortedWith(
             compareBy<ProgramSession> { it.date }.thenBy { it.startTime.ifBlank { "99:99" } }.thenBy { it.title }
         )
+        Program(sessions, favoriteIds(response))
     }
     suspend fun saveProfile(account: AccountSession, fullName: String, organization: String, position: String, category: String, interests: List<String>, about: String, phone: String, avatarBytes: ByteArray?): AccountSession = withContext(Dispatchers.Default) {
         val body = JSONObject().put("fullName", fullName).put("organization", organization).put("positionStatus", position)
@@ -362,6 +390,16 @@ internal object AccountApi {
             .put("avatarMimeType", "image/jpeg")
         sessionFrom(request("api/v1/users/me/profile", "PUT", body, account.token).put("token", account.token))
     }
+    suspend fun saveVisibility(token: String, email: ContactVisibility, phone: ContactVisibility) {
+        val body = JSONObject().put("emailVisibility", email.value).put("phoneVisibility", phone.value)
+        request("api/v1/users/me/contact-visibility", "PUT", body, token)
+    }
+
+    suspend fun contacts(token: String, peerId: String): List<String> {
+        val result = request("api/v1/participants/$peerId/contacts", token = token)
+        return listOf(result.optString("email"), result.optString("phone")).filter(String::isNotBlank)
+    }
+
     suspend fun logout(token: String) { request("api/v1/auth/logout", "POST", JSONObject(), token) }
     suspend fun deleteAccount(token: String) { request("api/v1/users/me/delete", "POST", JSONObject(), token) }
 }
@@ -478,7 +516,14 @@ fun AccountRoot() {
                         editingProfile = false
                     }, onLogout = logout, onCancel = { editingProfile = false }
                 )
-                else -> MainExperience(account = account!!, onLogout = logout, onEditProfile = { editingProfile = true }, onDeleteAccount = {
+                else -> MainExperience(account = account!!, onLogout = logout, onEditProfile = { editingProfile = true },
+                    onVisibilitySaved = { updated ->
+                        if (account?.token == updated.token) {
+                            account = updated
+                            SessionStore.save(context, updated)
+                        }
+                    },
+                    onDeleteAccount = {
                     val current = account
                     scope.launch {
                         try {
@@ -643,7 +688,7 @@ fun AccountRoot() {
             catch (e: Exception) { error = e.message ?: "Не удалось загрузить фото." }
         }
     }
-    Column(Modifier.fillMaxSize().background(Canvas).imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 20.dp)) {
+    Column(Modifier.fillMaxSize().background(Canvas).safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 20.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) { if (account.profileComplete) IconButton(onClick = onCancel) { Icon(Icons.Default.ArrowBack, "Назад", tint = Ink) }; Column { Text(if (account.profileComplete) "Моя анкета" else "Расскажите о себе", color = Ink, fontSize = 24.sp, fontWeight = FontWeight.Bold); Text(if (account.profileComplete) "Обновите данные профиля" else "Профиль нужен для каталога участников", color = Muted, fontSize = 12.sp) }; Spacer(Modifier.weight(1f)); TextButton(onClick = onLogout) { Text("Выйти") } }
         Surface(Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 14.dp), shape = RoundedCornerShape(12.dp), color = Mint) { Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Default.CheckCircle, null, tint = Teal, modifier = Modifier.size(18.dp)); Text("  Почта подтверждена: ${account.email}", color = Teal, fontSize = 11.sp) } }
         Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -665,7 +710,7 @@ fun AccountRoot() {
         }
         Spacer(Modifier.height(9.dp)); OutlinedTextField(interests, { interests = it }, Modifier.fillMaxWidth(), label = { Text("Интересы") }, placeholder = { Text("Через запятую: генотерапия, инвестиции…") }, shape = RoundedCornerShape(13.dp), minLines = 2)
         Spacer(Modifier.height(9.dp)); OutlinedTextField(about, { about = it }, Modifier.fillMaxWidth(), label = { Text("О себе") }, placeholder = { Text("Опишите опыт и цель участия") }, shape = RoundedCornerShape(13.dp), minLines = 3, maxLines = 5)
-        Text("* Обязательные поля. Электронная почта не показывается другим участникам до согласованного сценария встречи.", Modifier.padding(top = 8.dp), color = Muted, fontSize = 10.sp, lineHeight = 15.sp)
+        Text("* Обязательные поля. Видимость почты и телефона можно настроить в профиле.", Modifier.padding(top = 8.dp), color = Muted, fontSize = 10.sp, lineHeight = 15.sp)
         if (error != null) Text(error!!, Modifier.padding(top = 8.dp), color = Color(0xFFB2473E), fontSize = 12.sp)
         Button(onClick = {
             if (fullName.trim().length < 2 || organization.isBlank() || position.isBlank()) { error = "Заполните ФИО, организацию и должность или статус." }

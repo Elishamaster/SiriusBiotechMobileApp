@@ -22,7 +22,7 @@ internal data class MeetingSlot(val startsAt: String, val tables: List<String>) 
     val timeLabel: String get() = dateTime.format(meetingTime)
 }
 
-internal data class MeetingAvailability(val slots: List<MeetingSlot>, val durationMinutes: Int)
+internal data class MeetingAvailability(val slots: List<MeetingSlot>, val durationMinutes: Int, val pendingMeeting: Meeting?)
 
 internal enum class MeetingStatus(val label: String) {
     Pending("Ожидает ответа"), Confirmed("Подтверждена"), Declined("Отклонена"),
