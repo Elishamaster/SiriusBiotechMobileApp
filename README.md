@@ -82,7 +82,9 @@ $env:SIRIUS_CONTENT_BASE_URL = 'https://content-panel.example.org'
 .\backend\start-dev.ps1 -ConnectContentPanel
 ```
 
-Если окружение запуска уже содержит `SIRIUS_CONTENT_ADMIN_CODE`, флаг использует этот код. Дополнительные параметры backend:
+Если адрес ещё не задан, скрипт с флагом `-ConnectContentPanel` запросит его перед вводом кода. Если окружение уже содержит `SIRIUS_CONTENT_ADMIN_CODE`, скрипт использует этот код. При обычном запуске без флага и без адреса панели скрипт запускает локальный backend, даже если в PowerShell остался код организатора.
+
+Дополнительные параметры backend:
 
 ```text
 SIRIUS_CONTENT_BASE_URL=https://content-panel.example.org
