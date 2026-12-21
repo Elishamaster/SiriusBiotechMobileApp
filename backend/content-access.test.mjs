@@ -66,7 +66,7 @@ test('favorites follow the signed-in participant across sessions and stay out of
   let db;
   t.after(() => db?.close());
   const { mobile, dbPath } = await startBackend(t, {
-    SIRIUS_CONTENT_BASE_URL: `http://127.0.0.1:${panel.address().port}`, SIRIUS_CONTENT_ADMIN_CODE: organizerCode,
+    SIRIUS_CONTENT_BASE_URL: `http://127.0.0.1:${panel.address().port}/admin/`, SIRIUS_CONTENT_ADMIN_CODE: organizerCode,
   });
   db = new DatabaseSync(dbPath);
   db.exec(`INSERT INTO users VALUES('other','other@example.test','','','','active','','');
@@ -182,7 +182,9 @@ test('a rejected organizer code pauses login across both content endpoints', { t
     const resource = i === 11 ? 'program' : 'news';
     const response = await fetch(`${mobile}/api/v1/${resource}?refresh=1`, { headers: participant });
     assert.equal(response.status, 502);
-    assert.equal((await response.json()).error.code, 'CONTENT_SOURCE_AUTH_FAILED');
+    const { error } = await response.json();
+    assert.equal(error.code, 'CONTENT_SOURCE_AUTH_FAILED');
+    assert.match(error.message, /Панель отклонила вход/);
   }
   assert.equal(logins, 1);
 });

@@ -98,7 +98,7 @@ const localContentToken = process.env.NODE_ENV === 'development' ? process.env.S
 const remoteContentCacheTtlMs = Math.max(5_000, Number(process.env.SIRIUS_CONTENT_CACHE_TTL_MS) || 30_000);
 let remoteContentCookie = '';
 let remoteContentLogin;
-let panelLoginPausedUntil = 0;
+let panelLoginPause;
 const manualRefreshInterval = 5_000;
 const remoteContentCache = new Map();
 const remoteContentRequests = new Map();
@@ -274,7 +274,9 @@ function contentPanelBaseUrl() {
   if ((!localHttp && url.protocol !== 'https:') || url.username || url.password || url.search || url.hash) {
     throw new Error(configError);
   }
-  return `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
+  // Accept either the base URL or the address shown on the organizer login page.
+  const basePath = url.pathname.replace(/\/+$/, '').replace(/\/admin(?:\/login)?$/, '');
+  return `${url.origin}${basePath}`;
 }
 
 function panelConnectionFailed(error) {
@@ -285,10 +287,13 @@ function panelConnectionFailed(error) {
   fail(502, 'CONTENT_SOURCE_UNAVAILABLE', 'Панель организатора временно недоступна.');
 }
 
-function panelAuthFailed() {
+function panelAuthFailed(reason, message) {
   remoteContentCookie = '';
-  panelLoginPausedUntil = Date.now() + 30_000;
-  fail(502, 'CONTENT_SOURCE_AUTH_FAILED', 'Не удалось авторизовать сервер в панели организатора.');
+  if (!panelLoginPause || Date.now() >= panelLoginPause.until) {
+    console.error(`Content panel authentication failed: ${reason}. Login paused for 30 seconds.`);
+  }
+  panelLoginPause = { until: Date.now() + 30_000, message };
+  fail(502, 'CONTENT_SOURCE_AUTH_FAILED', message);
 }
 
 async function loginToContentPanel() {
@@ -308,15 +313,23 @@ async function loginToContentPanel() {
     panelConnectionFailed(error);
   }
   await response.body?.cancel();
-  if (!response.ok) panelAuthFailed();
+  if (!response.ok) {
+    let message = 'Не удалось войти в панель организатора. Проверьте журнал сервера.';
+    if (response.status === 401 || response.status === 403) {
+      message = 'Панель отклонила вход. Проверьте код организатора и его доступ.';
+    } else if (response.status === 404 || response.status === 405) {
+      message = 'По настроенному адресу не найден вход в панель. Проверьте адрес в настройках сервера.';
+    }
+    panelAuthFailed(`login returned HTTP ${response.status}`, message);
+  }
   const cookie = response.headers.getSetCookie().map(value => value.split(';', 1)[0]).filter(Boolean).join('; ');
-  if (!cookie) panelAuthFailed();
+  if (!cookie) panelAuthFailed('login returned no session cookie', 'Панель не выдала сеанс. Проверьте адрес панели и код организатора.');
   return cookie;
 }
 
 async function getContentCookie(rejectedCookie) {
-  if (Date.now() < panelLoginPausedUntil) {
-    fail(502, 'CONTENT_SOURCE_AUTH_FAILED', 'Вход в панель временно приостановлен. Повторите позже.');
+  if (panelLoginPause && Date.now() < panelLoginPause.until) {
+    fail(502, 'CONTENT_SOURCE_AUTH_FAILED', panelLoginPause.message);
   }
   if (remoteContentCookie && remoteContentCookie !== rejectedCookie) return remoteContentCookie;
   remoteContentLogin ??= loginToContentPanel().finally(() => { remoteContentLogin = undefined; });
@@ -472,7 +485,9 @@ async function loadRemoteContent(kind) {
   }
   if (!response.ok) {
     await response.body?.cancel();
-    if (response.status === 401 || response.status === 403) panelAuthFailed();
+    if (response.status === 401 || response.status === 403) {
+      panelAuthFailed(`reading content returned HTTP ${response.status}`, 'Сеанс панели не даёт доступа к контенту. Проверьте права кода организатора.');
+    }
     fail(502, 'CONTENT_SOURCE_UNAVAILABLE', 'Не удалось загрузить данные из панели организатора.');
   }
   let payload;
