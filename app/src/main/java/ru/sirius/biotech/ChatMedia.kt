@@ -1,13 +1,18 @@
 package ru.sirius.biotech
 
 import android.content.Context
+import android.content.ClipData
+import android.content.Intent
 import android.graphics.BitmapFactory
+import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.net.Uri
-import android.widget.MediaController
-import android.widget.VideoView
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.webkit.MimeTypeMap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AudioFile
@@ -27,12 +32,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -56,6 +63,39 @@ internal enum class ChatMediaKind(val label: String, val mimeTypes: List<String>
 
 internal data class ChatUpload(val file: File, val mimeType: String)
 internal class ChatMediaException(message: String) : IOException(message)
+
+internal fun ChatMessage.attachmentName(): String {
+    val extension = when (mediaType) {
+        "audio/mp4" -> "m4a"
+        "audio/mpeg" -> "mp3"
+        else -> MimeTypeMap.getSingleton().getExtensionFromMimeType(mediaType) ?: "bin"
+    }
+    return "sirius-$id.$extension"
+}
+
+internal suspend fun openChatAudio(context: Context, repository: ChatRepository, message: ChatMessage) {
+    val mimeType = checkNotNull(message.mediaType)
+    val dir = File(context.cacheDir, "chat-share")
+    val file = File(dir, "${UUID.randomUUID()}-${message.attachmentName()}")
+    try {
+        withContext(Dispatchers.IO) {
+            if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Cannot create share cache")
+            val expiry = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
+            dir.listFiles()?.filter { it.isFile && it.lastModified() < expiry }?.forEach { it.delete() }
+            repository.downloadMedia(message.id, mimeType, file)
+        }
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.chatfiles", file)
+        val view = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mimeType)
+            clipData = ClipData.newRawUri(message.attachmentName(), uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(view, "Открыть с помощью…"))
+    } catch (error: Exception) {
+        file.delete()
+        throw error
+    }
+}
 
 internal suspend fun InputStream.copyChatMediaTo(output: OutputStream) {
     val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
@@ -106,6 +146,7 @@ internal fun ChatMediaDialog(
     kind: ChatMediaKind,
     repository: ChatRepository,
     onClose: () -> Unit,
+    onSave: () -> Unit,
     onSessionExpired: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -137,6 +178,7 @@ internal fun ChatMediaDialog(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(kind.label, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge, color = Ink)
+                TextButton(onClick = onSave) { Text("Скачать") }
                 IconButton(onClick = onClose) { Icon(Icons.Default.Close, "Закрыть вложение", tint = Ink) }
             }
             Box(Modifier.fillMaxWidth().weight(1f).padding(12.dp), contentAlignment = Alignment.Center) {
@@ -151,84 +193,157 @@ internal fun ChatMediaDialog(
                         Image(it, "Вложенное фото", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
                     }
                     kind == ChatMediaKind.Video -> ChatVideo(file) { playbackError = true }
-                    kind == ChatMediaKind.Audio -> ChatAudio(file) { playbackError = true }
+                    else -> Unit
                 }
             }
         }
     }
 }
 
-private fun decodeChatImage(file: File): ImageBitmap {
+internal fun decodeChatImage(file: File, maxSide: Int = 2048): ImageBitmap {
     val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(file.path, options)
     options.inJustDecodeBounds = false
     options.inSampleSize = 1
-    while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize > 2048) options.inSampleSize *= 2
+    while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize > maxSide) options.inSampleSize *= 2
     return BitmapFactory.decodeFile(file.path, options)?.asImageBitmap()
         ?: throw IOException("Cannot decode attachment")
 }
 
 @Composable
-private fun ChatVideo(file: File, onError: () -> Unit) {
-    var video by remember(file) { mutableStateOf<VideoView?>(null) }
-    PausePlaybackOnBackground { video?.pause() }
-    AndroidView(
-        modifier = Modifier.fillMaxSize(),
-        factory = { context ->
-            VideoView(context).apply {
-                video = this
-                val controls = MediaController(context)
-                setMediaController(controls)
-                setOnPreparedListener { controls.show() }
-                setOnErrorListener { _, _, _ -> onError(); true }
-                setVideoPath(file.absolutePath)
-            }
-        },
-        onReset = null,
-        onRelease = { it.stopPlayback(); video = null },
-    )
+internal fun ChatPhotoThumbnail(message: ChatMessage, repository: ChatRepository, onOpen: () -> Unit) {
+    var bitmap by remember(message.id) { mutableStateOf<ImageBitmap?>(null) }
+    var failed by remember(message.id) { mutableStateOf(false) }
+    var attempt by remember(message.id) { mutableIntStateOf(0) }
+    LaunchedEffect(message.id, repository, attempt) {
+        try {
+            bitmap = repository.thumbnail(message)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            failed = true
+        }
+    }
+    val preview = bitmap
+    if (preview == null) {
+        Box(Modifier.width(232.dp).height(150.dp).background(Canvas), contentAlignment = Alignment.Center) {
+            if (failed) TextButton(onClick = { failed = false; attempt++ }) { Text("Загрузить фото") }
+            else CircularProgressIndicator(Modifier.size(24.dp), color = Teal, strokeWidth = 2.dp)
+        }
+    } else {
+        val ratio = (preview.width.toFloat() / preview.height).coerceIn(0.8f, 2f)
+        Image(
+            preview, "Фото в чате",
+            Modifier.width(232.dp).aspectRatio(ratio).clickable(onClickLabel = "Открыть фото", onClick = onOpen),
+            contentScale = ContentScale.Fit,
+        )
+    }
 }
 
 @Composable
-private fun ChatAudio(file: File, onError: () -> Unit) {
-    var player by remember(file) { mutableStateOf<MediaPlayer?>(null) }
+private fun ChatVideo(file: File, onError: () -> Unit) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var engine by remember(file) { mutableStateOf<MediaPlayer?>(null) }
+    var surface by remember(file) { mutableStateOf<SurfaceHolder?>(null) }
+    var ready by remember(file) { mutableStateOf(false) }
     var playing by remember(file) { mutableStateOf(false) }
-    DisposableEffect(file) {
-        val audio = MediaPlayer()
-        audio.setOnPreparedListener { player = it }
-        audio.setOnCompletionListener { playing = false }
-        audio.setOnErrorListener { _, _, _ -> onError(); true }
-        try {
-            audio.setDataSource(file.absolutePath)
-            audio.prepareAsync()
-        } catch (_: Exception) {
-            onError()
+    var started by remember(file) { mutableStateOf(false) }
+    var aspect by remember(file) { mutableFloatStateOf(16f / 9f) }
+    var duration by remember(file) { mutableIntStateOf(0) }
+    var position by remember(file) { mutableIntStateOf(0) }
+    var scrub by remember(file) { mutableStateOf<Float?>(null) }
+    val reportError by rememberUpdatedState(onError)
+
+    DisposableEffect(file, lifecycle) {
+        val player = MediaPlayer()
+        engine = player
+        player.setAudioAttributes(AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build())
+        player.setOnVideoSizeChangedListener { _, width, height ->
+            if (width > 0 && height > 0) aspect = width.toFloat() / height
         }
-        onDispose { audio.release() }
-    }
-    PausePlaybackOnBackground {
-        if (playing) {
-            player?.pause()
+        player.setOnPreparedListener {
+            duration = it.duration
+            ready = true
+        }
+        player.setOnCompletionListener {
+            position = duration
             playing = false
         }
-    }
-    if (player == null) CircularProgressIndicator(color = Teal)
-    else Button(onClick = {
-        val audio = player ?: return@Button
-        if (playing) audio.pause() else audio.start()
-        playing = !playing
-    }) {
-        Text(if (playing) "Пауза" else "Воспроизвести")
-    }
-}
-
-@Composable
-private fun PausePlaybackOnBackground(onPause: () -> Unit) {
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val pause by rememberUpdatedState(onPause)
-    DisposableEffect(lifecycle) {
-        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) pause() }
+        player.setOnErrorListener { _, _, _ -> reportError(); true }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && playing) {
+                player.pause()
+                playing = false
+            }
+        }
         lifecycle.addObserver(observer)
-        onDispose { lifecycle.removeObserver(observer) }
+        try {
+            player.setDataSource(file.absolutePath)
+            player.prepareAsync()
+        } catch (_: Exception) {
+            reportError()
+        }
+        onDispose {
+            lifecycle.removeObserver(observer)
+            player.release()
+        }
+    }
+    LaunchedEffect(engine, surface, ready) {
+        val player = engine ?: return@LaunchedEffect
+        player.setDisplay(surface)
+        if (surface != null && ready && !started && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            player.start()
+            started = true
+            playing = true
+        }
+    }
+    LaunchedEffect(engine, playing) {
+        while (playing) {
+            position = engine?.currentPosition ?: break
+            delay(250)
+        }
+    }
+
+    Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+        BoxWithConstraints(
+            Modifier.weight(1f).fillMaxWidth().background(Color.Black),
+            contentAlignment = Alignment.Center,
+        ) {
+            val width = minOf(maxWidth, maxHeight * aspect)
+            AndroidView(
+                modifier = Modifier.size(width, width / aspect),
+                factory = { context ->
+                    SurfaceView(context).apply {
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            override fun surfaceCreated(holder: SurfaceHolder) { surface = holder }
+                            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+                            override fun surfaceDestroyed(holder: SurfaceHolder) { if (surface === holder) surface = null }
+                        })
+                    }
+                },
+            )
+            if (!ready) CircularProgressIndicator(color = Mint)
+        }
+        if (ready && duration > 0) {
+            Slider(
+                value = scrub ?: position.toFloat().coerceIn(0f, duration.toFloat()),
+                onValueChange = { scrub = it },
+                onValueChangeFinished = {
+                    scrub?.let { engine?.seekTo(it.toInt()); position = it.toInt() }
+                    scrub = null
+                },
+                valueRange = 0f..duration.toFloat(),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+            )
+        }
+        Button(enabled = ready, onClick = {
+            val player = engine ?: return@Button
+            if (playing) player.pause() else player.start()
+            started = true
+            playing = !playing
+        }, modifier = Modifier.padding(vertical = 8.dp)) {
+            Text(if (playing) "Пауза" else "Воспроизвести")
+        }
     }
 }

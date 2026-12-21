@@ -130,4 +130,54 @@ test('private chat history persists, paginates, and can be retrieved only by its
     assert.equal(result.headers.get('content-type'), 'image/png');
     assert.deepEqual(Buffer.from(await result.arrayBuffer()), image);
   }
+
+  const changes = async (user, after) => {
+    const result = await fetch(`${base}/changes?after=${after}`, { headers: headers(user) });
+    assert.equal(result.status, 200);
+    return result.json();
+  };
+  const edit = (user, target, text, revision = target.revision) => fetch(`${base}/messages/${target.id}`, {
+    method: 'PUT',
+    headers: { ...headers(user), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, revision }),
+  });
+  const remove = (user, target) => fetch(`${base}/messages/${target.id}`, { method: 'DELETE', headers: headers(user) });
+  const baseline = (await changes(bob, attachment.revision - 1)).nextAfter;
+  assert.equal((await edit(bob, message, 'Чужое сообщение')).status, 404);
+  assert.equal((await remove(bob, attachment)).status, 404);
+  assert.equal((await edit(alice, message, ' ')).status, 400);
+
+  const editedResponse = await edit(alice, message, 'Исправлено');
+  assert.equal(editedResponse.status, 200);
+  const edited = (await editedResponse.json()).message;
+  assert.equal(edited.text, 'Исправлено');
+  assert.ok(edited.editedAt);
+  assert.ok(edited.revision > baseline);
+  assert.equal((await edit(alice, message, 'Другая версия')).status, 409);
+  const repeated = await send(alice, bob, 'Привет!', clientId);
+  assert.equal(repeated.status, 200);
+  assert.deepEqual((await repeated.json()).message, edited);
+
+  const caption = await edit(alice, attachment, 'Подпись к фото');
+  assert.equal(caption.status, 200);
+  assert.equal((await caption.json()).message.mediaType, 'image/png');
+  const deletion = await remove(alice, attachment);
+  assert.equal(deletion.status, 200);
+  const tombstone = (await deletion.json()).message;
+  assert.equal(tombstone.deleted, true);
+  assert.equal(tombstone.text, '');
+  assert.equal(tombstone.mediaType, undefined);
+  assert.equal((await download(bob, attachment.id)).status, 404);
+  assert.equal((await upload(alice, image)).status, 410);
+  assert.deepEqual((await (await remove(alice, attachment)).json()).message, tombstone);
+  assert.deepEqual((await (await read(bob, attachment.id - 1)).json()).messages, []);
+
+  await stop();
+  base = await start();
+  const recipientChanges = await changes(bob, baseline);
+  assert.deepEqual(recipientChanges.messages.map(row => [row.id, row.text, !!row.deleted]), [
+    [message.id, 'Исправлено', false], [attachment.id, '', true],
+  ]);
+  assert.deepEqual((await changes(carol, baseline)).messages, []);
+  assert.deepEqual((await changes(bob, recipientChanges.nextAfter)).messages, []);
 });

@@ -242,11 +242,22 @@ internal object AccountApi {
         }
     }
 
-    suspend fun chatMessages(token: String, after: Long): ChatPage = withContext(Dispatchers.Default) {
-        val result = request("api/v1/chats/messages?after=$after", token = token)
+    suspend fun chatChanges(token: String, after: Long): ChatChanges = withContext(Dispatchers.Default) {
+        val result = request("api/v1/chats/changes?after=$after", token = token)
         val rows = result.getJSONArray("messages")
-        ChatPage(List(rows.length()) { ChatMessage.fromJson(rows.getJSONObject(it)) }, result.getBoolean("hasMore"))
+        ChatChanges(
+            List(rows.length()) { ChatMessage.fromJson(rows.getJSONObject(it)) },
+            result.getBoolean("hasMore"), result.getLong("nextAfter"),
+        )
     }
+
+    suspend fun editChatMessage(token: String, id: Long, text: String, revision: Long): ChatMessage =
+        ChatMessage.fromJson(request(
+            "api/v1/chats/messages/$id", "PUT", JSONObject().put("text", text).put("revision", revision), token,
+        ).getJSONObject("message"))
+
+    suspend fun deleteChatMessage(token: String, id: Long): ChatMessage =
+        ChatMessage.fromJson(request("api/v1/chats/messages/$id", "DELETE", token = token).getJSONObject("message"))
 
     suspend fun sendChatMessage(token: String, peerId: String, text: String, clientId: String): ChatMessage {
         val body = JSONObject().put("text", text).put("clientId", clientId)

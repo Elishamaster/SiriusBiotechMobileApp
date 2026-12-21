@@ -1,5 +1,7 @@
 package ru.sirius.biotech
 
+import android.app.Activity
+import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -16,6 +18,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -29,7 +32,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -182,6 +189,115 @@ internal fun ChatScreen(
     var uploadId by remember { mutableStateOf<String?>(null) }
     var preparing by remember { mutableStateOf(false) }
     var openMedia by remember { mutableStateOf<ChatMessage?>(null) }
+    var editing by remember { mutableStateOf<ChatMessage?>(null) }
+    var deleting by remember { mutableStateOf<ChatMessage?>(null) }
+    var changeBusy by remember { mutableStateOf(false) }
+    var changeError by remember { mutableStateOf<String?>(null) }
+    var fileBusy by remember { mutableStateOf(false) }
+    var fileFeedback by remember { mutableStateOf<String?>(null) }
+    var pendingSave by remember { mutableStateOf<File?>(null) }
+    val saveFile = pendingSave
+    DisposableEffect(saveFile) { onDispose { saveFile?.delete() } }
+    val savePicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val file = pendingSave
+        val target = result.data?.data
+        if (result.resultCode == Activity.RESULT_OK && file != null && target != null) {
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        val output = context.contentResolver.openOutputStream(target, "w")
+                            ?: throw IOException("Cannot open destination")
+                        output.use { file.inputStream().use { input -> input.copyChatMediaTo(it) } }
+                    }
+                    fileFeedback = "Файл сохранён."
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    fileFeedback = "Не удалось сохранить файл."
+                } finally {
+                    pendingSave = null
+                    fileBusy = false
+                }
+            }
+        } else {
+            pendingSave = null
+            fileBusy = false
+        }
+    }
+
+    fun saveAttachment(message: ChatMessage) {
+        val mimeType = message.mediaType ?: return
+        if (fileBusy) return
+        fileBusy = true
+        fileFeedback = null
+        scope.launch {
+            val file = File(context.cacheDir, "chat-save-${UUID.randomUUID()}")
+            var pickerOpened = false
+            try {
+                repository.downloadMedia(message.id, mimeType, file)
+                pendingSave = file
+                savePicker.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = mimeType
+                    putExtra(Intent.EXTRA_TITLE, message.attachmentName())
+                })
+                pickerOpened = true
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if ((error as? ApiException)?.status == 401) onSessionExpired()
+                else fileFeedback = (error as? ApiException)?.message ?: "Не удалось скачать файл."
+            } finally {
+                if (!pickerOpened) {
+                    file.delete()
+                    pendingSave = null
+                    fileBusy = false
+                }
+            }
+        }
+    }
+
+    fun openAttachment(message: ChatMessage) {
+        if (ChatMediaKind.fromMimeType(message.mediaType) != ChatMediaKind.Audio) {
+            openMedia = message
+            return
+        }
+        if (fileBusy) return
+        fileBusy = true
+        fileFeedback = null
+        scope.launch {
+            try {
+                openChatAudio(context, repository, message)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if ((error as? ApiException)?.status == 401) onSessionExpired()
+                else fileFeedback = (error as? ApiException)?.message ?: "Не удалось открыть аудио."
+            } finally {
+                fileBusy = false
+            }
+        }
+    }
+
+    fun changeMessage(message: ChatMessage, replacement: String?) {
+        if (changeBusy) return
+        changeBusy = true
+        changeError = null
+        scope.launch {
+            try {
+                if (replacement == null) repository.delete(message.id) else repository.edit(message, replacement)
+                editing = null
+                deleting = null
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if ((error as? ApiException)?.status == 401) onSessionExpired()
+                else changeError = (error as? ApiException)?.message ?: "Не удалось изменить сообщение."
+            } finally {
+                changeBusy = false
+            }
+        }
+    }
     val uploadFile = upload?.file
     DisposableEffect(uploadFile) { onDispose { uploadFile?.delete() } }
     val pickMedia = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -210,6 +326,7 @@ internal fun ChatScreen(
             val previousId = page?.messages?.firstOrNull()?.id
             val newest = updated.messages.firstOrNull()
             page = updated
+            openMedia?.let { open -> if (updated.messages.none { it.id == open.id }) openMedia = null }
             cacheError = null
             if (newest != null && previousId != newest.id && (wasAtEnd || newest.senderId == accountId)) {
                 listState.requestScrollToItem(0)
@@ -241,7 +358,12 @@ internal fun ChatScreen(
             contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             items(page?.messages.orEmpty(), key = { it.id }) { message ->
-                MessageBubble(message, message.senderId == accountId) { openMedia = message }
+                MessageBubble(
+                    message, message.senderId == accountId, repository,
+                    onOpenMedia = { openAttachment(message) }, onSave = { saveAttachment(message) },
+                    onEdit = { changeError = null; editing = message },
+                    onDelete = { changeError = null; deleting = message },
+                )
             }
             if (page?.hasMore == true) {
                 item {
@@ -252,6 +374,8 @@ internal fun ChatScreen(
             }
         }
         sendError?.let { ChatStatus(it) }
+        fileFeedback?.let { ChatStatus(it) }
+        if (fileBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (preparing) LinearProgressIndicator(Modifier.fillMaxWidth())
         upload?.let { pending ->
             val kind = ChatMediaKind.fromMimeType(pending.mimeType)
@@ -326,34 +450,143 @@ internal fun ChatScreen(
     }
     openMedia?.let { message ->
         ChatMediaKind.fromMimeType(message.mediaType)?.let { kind ->
-            ChatMediaDialog(message, kind, repository, onClose = { openMedia = null }, onSessionExpired)
+            ChatMediaDialog(
+                message, kind, repository, onClose = { openMedia = null },
+                onSave = { saveAttachment(message) }, onSessionExpired = onSessionExpired,
+            )
         }
+    }
+    editing?.let { message ->
+        key(message.id) {
+            EditChatMessageDialog(message, changeBusy, changeError, { editing = null }) { changeMessage(message, it) }
+        }
+    }
+    deleting?.let { message ->
+        AlertDialog(
+            onDismissRequest = { if (!changeBusy) deleting = null },
+            title = { Text("Удалить сообщение?") },
+            text = { Text(changeError ?: "Сообщение исчезнет из чата у обоих участников.") },
+            dismissButton = { TextButton(enabled = !changeBusy, onClick = { deleting = null }) { Text("Отмена") } },
+            confirmButton = {
+                TextButton(enabled = !changeBusy, onClick = { changeMessage(message, null) }) { Text("Удалить") }
+            },
+        )
     }
 }
 
 @Composable
-private fun MessageBubble(message: ChatMessage, mine: Boolean, onOpenMedia: () -> Unit) {
+private fun MessageBubble(
+    message: ChatMessage,
+    mine: Boolean,
+    repository: ChatRepository,
+    onOpenMedia: () -> Unit,
+    onSave: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+) {
     val foreground = if (mine) Color.White else Ink
     val kind = ChatMediaKind.fromMimeType(message.mediaType)
+    val hasActions = mine || kind != null
     Column(Modifier.fillMaxWidth(), horizontalAlignment = if (mine) Alignment.End else Alignment.Start) {
-        Surface(color = if (mine) Teal else Color.White, shape = RoundedCornerShape(18.dp), shadowElevation = 1.dp) {
-            if (kind == null) {
-                Text(message.text.ifBlank { "Вложение недоступно" }, Modifier.widthIn(max = 285.dp).padding(horizontal = 14.dp, vertical = 10.dp),
-                    color = foreground, fontSize = 13.sp, lineHeight = 19.sp)
-            } else {
-                Row(
-                    Modifier.clickable(onClickLabel = "Открыть вложение", onClick = onOpenMedia)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    ChatMediaIcon(kind, foreground)
-                    Text(kind.label, color = foreground, fontSize = 13.sp)
+        Row(verticalAlignment = Alignment.Top) {
+            Surface(
+                modifier = Modifier.widthIn(max = 260.dp),
+                color = if (mine) Teal else Color.White,
+                shape = RoundedCornerShape(18.dp),
+                shadowElevation = 1.dp,
+            ) {
+                Column {
+                    when (kind) {
+                        ChatMediaKind.Photo -> ChatPhotoThumbnail(message, repository, onOpenMedia)
+                        ChatMediaKind.Audio, ChatMediaKind.Video -> Row(
+                            Modifier.clickable(onClickLabel = "Открыть вложение", onClick = onOpenMedia)
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            ChatMediaIcon(kind, foreground)
+                            Column {
+                                Text(kind.label, color = foreground, fontSize = 13.sp)
+                                if (kind == ChatMediaKind.Audio) {
+                                    Text("Открыть с помощью…", color = foreground, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                        null -> Unit
+                    }
+                    if (message.text.isNotBlank() || kind == null) {
+                        Text(
+                            message.text.ifBlank { "Вложение недоступно" },
+                            Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            color = foreground, fontSize = 13.sp, lineHeight = 19.sp,
+                        )
+                    }
+                }
+            }
+            if (hasActions) {
+                var actionsOpen by remember { mutableStateOf(false) }
+                Box {
+                    IconButton(onClick = { actionsOpen = true }, modifier = Modifier.size(40.dp)) {
+                        Icon(Icons.Default.MoreVert, "Действия с сообщением", tint = Muted)
+                    }
+                    DropdownMenu(expanded = actionsOpen, onDismissRequest = { actionsOpen = false }) {
+                        if (kind != null) DropdownMenuItem(text = { Text("Скачать") }, onClick = {
+                            actionsOpen = false
+                            onSave()
+                        })
+                        if (mine) {
+                            DropdownMenuItem(text = { Text("Редактировать") }, onClick = {
+                                actionsOpen = false
+                                onEdit()
+                            })
+                            DropdownMenuItem(text = { Text("Удалить") }, onClick = {
+                                actionsOpen = false
+                                onDelete()
+                            })
+                        }
+                    }
                 }
             }
         }
-        Text(chatTimestamp(message.sentAt), Modifier.padding(top = 3.dp, start = 4.dp, end = 4.dp), color = Muted, fontSize = 10.sp)
+        val timestamp = chatTimestamp(message.sentAt)
+        Text(
+            if (message.editedAt == null) timestamp else "изменено · $timestamp",
+            Modifier.padding(top = 3.dp, end = if (mine) 44.dp else 0.dp),
+            color = Muted, fontSize = 10.sp,
+        )
     }
+}
+
+@Composable
+private fun EditChatMessageDialog(
+    message: ChatMessage,
+    busy: Boolean,
+    error: String?,
+    onClose: () -> Unit,
+    onSave: (String) -> Unit,
+) {
+    var text by rememberSaveable(message.id) { mutableStateOf(message.text) }
+    AlertDialog(
+        onDismissRequest = { if (!busy) onClose() },
+        title = { Text(if (message.mediaType == null) "Редактировать сообщение" else "Редактировать подпись") },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = text, onValueChange = { text = it.take(CHAT_MESSAGE_LIMIT) },
+                    enabled = !busy, maxLines = 6, modifier = Modifier.fillMaxWidth(),
+                    label = { Text(if (message.mediaType == null) "Сообщение" else "Подпись") },
+                )
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 8.dp)) }
+            }
+        },
+        dismissButton = { TextButton(enabled = !busy, onClick = onClose) { Text("Отмена") } },
+        confirmButton = {
+            TextButton(
+                enabled = !busy && (message.mediaType != null || text.isNotBlank()) && text.trim() != message.text,
+                onClick = { onSave(text.trim()) },
+            ) { Text("Сохранить") }
+        },
+    )
 }
 
 @Composable

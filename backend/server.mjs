@@ -61,6 +61,9 @@ CREATE TABLE IF NOT EXISTS chat_messages (
   client_id TEXT NOT NULL,
   body TEXT NOT NULL,
   sent_at TEXT NOT NULL,
+  edited_at TEXT,
+  deleted_at TEXT,
+  original_body_hash TEXT,
   CHECK(sender_id <> recipient_id),
   UNIQUE(sender_id, client_id)
 );
@@ -72,9 +75,21 @@ CREATE TABLE IF NOT EXISTS chat_media (
   content_hash TEXT NOT NULL,
   content BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS chat_changes (
+  revision INTEGER PRIMARY KEY AUTOINCREMENT,
+  message_id INTEGER NOT NULL UNIQUE REFERENCES chat_messages(id) ON DELETE CASCADE
+);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_users_status ON users(account_status);
 `);
+
+const chatColumns = new Set(db.prepare('PRAGMA table_info(chat_messages)').all().map(column => column.name));
+for (const column of ['edited_at', 'deleted_at', 'original_body_hash']) {
+  if (!chatColumns.has(column)) db.exec(`ALTER TABLE chat_messages ADD COLUMN ${column} TEXT`);
+}
+db.exec(`INSERT OR IGNORE INTO chat_changes(message_id)
+  SELECT m.id FROM chat_messages m LEFT JOIN chat_changes c ON c.message_id=m.id
+  WHERE c.message_id IS NULL ORDER BY m.id`);
 
 const profileColumns = new Set(db.prepare('PRAGMA table_info(profiles)').all().map(column => column.name));
 if (!profileColumns.has('avatar_data')) db.exec('ALTER TABLE profiles ADD COLUMN avatar_data BLOB');
@@ -267,21 +282,49 @@ const chatPage = db.prepare(`
   WITH page AS (
     SELECT * FROM (
       SELECT id, sender_id, recipient_id AS peer_id, body, sent_at
-      FROM chat_messages WHERE sender_id=? AND id>?
+      FROM chat_messages WHERE sender_id=? AND id>? AND deleted_at IS NULL
       UNION ALL
       SELECT id, sender_id, sender_id AS peer_id, body, sent_at
-      FROM chat_messages WHERE recipient_id=? AND id>?
+      FROM chat_messages WHERE recipient_id=? AND id>? AND deleted_at IS NULL
     ) ORDER BY id LIMIT ?
   )
-  SELECT page.*, p.full_name, p.organization, p.avatar_data IS NOT NULL AS has_avatar, media.mime_type
+  SELECT page.*, p.full_name, p.organization, p.avatar_data IS NOT NULL AS has_avatar, media.mime_type, change.revision
   FROM page LEFT JOIN profiles p ON p.user_id=page.peer_id
   LEFT JOIN chat_media media ON media.message_id=page.id
+  JOIN chat_changes change ON change.message_id=page.id
   ORDER BY page.id
 `);
+const changedChatMessages = db.prepare(`
+  SELECT m.id, m.sender_id, m.body, m.sent_at, m.edited_at, m.deleted_at, c.revision,
+    p.full_name, p.organization, p.avatar_data IS NOT NULL AS has_avatar,
+    CASE WHEN m.sender_id=? THEN m.recipient_id ELSE m.sender_id END AS peer_id, media.mime_type
+  FROM chat_changes c
+  JOIN chat_messages m ON m.id=c.message_id
+  LEFT JOIN profiles p ON p.user_id=CASE WHEN m.sender_id=? THEN m.recipient_id ELSE m.sender_id END
+  LEFT JOIN chat_media media ON media.message_id=m.id
+  WHERE c.revision>? AND c.revision<=? AND (m.sender_id=? OR m.recipient_id=?)
+  ORDER BY c.revision LIMIT ?`);
+const recordChatChange = db.prepare('INSERT OR REPLACE INTO chat_changes(message_id) VALUES(?)');
+const chatRevision = db.prepare('SELECT revision FROM chat_changes WHERE message_id=?');
+function writeChatChange(work) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = work();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 function chatMessage(row) {
   return {
     id: row.id, senderId: row.sender_id, text: row.body, sentAt: row.sent_at,
     ...(row.mime_type ? { mediaType: row.mime_type } : {}),
+    ...(row.edited_at ? { editedAt: row.edited_at } : {}),
+    ...(row.deleted_at ? { deleted: true } : {}),
+    revision: row.revision,
     peer: {
       id: row.peer_id, fullName: row.full_name || 'Участник недоступен',
       organization: row.organization || '', hasAvatar: Boolean(row.has_avatar),
@@ -708,6 +751,60 @@ const server = createServer(async (req, res) => {
       return send(res, 200, { messages: rows.slice(0, chatPageSize).map(chatMessage), hasMore: rows.length > chatPageSize });
     }
 
+    if (req.method === 'GET' && path === '/api/v1/chats/changes') {
+      const { id } = getAuth(req);
+      const after = url.searchParams.get('after') ?? '0';
+      const cursor = Number(after);
+      if (!/^\d+$/.test(after) || !Number.isSafeInteger(cursor)) {
+        fail(400, 'INVALID_CHAT_CURSOR', 'Неверный курсор истории сообщений.');
+      }
+      const upper = db.prepare('SELECT COALESCE(MAX(revision), 0) AS revision FROM chat_changes').get().revision;
+      const rows = changedChatMessages.all(id, id, cursor, upper, id, id, chatPageSize + 1);
+      const hasMore = rows.length > chatPageSize;
+      const messages = rows.slice(0, chatPageSize).map(chatMessage);
+      return send(res, 200, { messages, hasMore, nextAfter: hasMore ? messages.at(-1).revision : Math.max(cursor, upper) });
+    }
+
+    const chatMessageRoute = /^\/api\/v1\/chats\/messages\/(\d+)$/.exec(path);
+    if (chatMessageRoute && (req.method === 'PUT' || req.method === 'DELETE')) {
+      const { id } = getAuth(req);
+      const messageId = Number(chatMessageRoute[1]);
+      const body = req.method === 'PUT' ? await readJson(req) : null;
+      const message = writeChatChange(() => {
+        const row = Number.isSafeInteger(messageId) && db.prepare(`
+          SELECT m.*, p.full_name, p.organization, p.avatar_data IS NOT NULL AS has_avatar, media.mime_type, c.revision
+          FROM chat_messages m JOIN chat_changes c ON c.message_id=m.id
+          LEFT JOIN profiles p ON p.user_id=m.recipient_id
+          LEFT JOIN chat_media media ON media.message_id=m.id
+          WHERE m.id=? AND m.sender_id=?`).get(messageId, id);
+        if (!row) fail(404, 'CHAT_MESSAGE_NOT_FOUND', 'Сообщение недоступно.');
+        row.peer_id = row.recipient_id;
+
+        if (req.method === 'PUT') {
+          if (row.deleted_at) fail(404, 'CHAT_MESSAGE_NOT_FOUND', 'Сообщение удалено.');
+          const text = typeof body?.text === 'string' ? body.text.trim() : null;
+          if (text === null || text.length > 4000 || (!text && !row.mime_type) || !Number.isSafeInteger(body?.revision)) {
+            fail(400, 'INVALID_CHAT_MESSAGE', 'Проверьте текст сообщения.');
+          }
+          if (text === row.body) return chatMessage(row);
+          if (body.revision !== row.revision) fail(409, 'CHAT_MESSAGE_CHANGED', 'Сообщение уже изменилось. Откройте его заново.');
+          const editedAt = nowIso();
+          db.prepare(`UPDATE chat_messages SET body=?, edited_at=?, original_body_hash=COALESCE(original_body_hash, ?)
+            WHERE id=?`).run(text, editedAt, digest(row.body), messageId);
+          recordChatChange.run(messageId);
+          return chatMessage({ ...row, body: text, edited_at: editedAt, revision: chatRevision.get(messageId).revision });
+        }
+
+        if (row.deleted_at) return chatMessage(row);
+        const deletedAt = nowIso();
+        db.prepare("UPDATE chat_messages SET body='', deleted_at=?, original_body_hash=NULL WHERE id=?").run(deletedAt, messageId);
+        db.prepare('DELETE FROM chat_media WHERE message_id=?').run(messageId);
+        recordChatChange.run(messageId);
+        return chatMessage({ ...row, body: '', mime_type: null, deleted_at: deletedAt, revision: chatRevision.get(messageId).revision });
+      });
+      return send(res, 200, { message });
+    }
+
     const chatMediaRoute = /^\/api\/v1\/chats\/media\/(\d+)$/.exec(path);
     if (req.method === 'GET' && chatMediaRoute) {
       const { id } = getAuth(req);
@@ -750,7 +847,8 @@ const server = createServer(async (req, res) => {
       const existing = db.prepare(`SELECT message.*, media.mime_type, media.content_hash
         FROM chat_messages message LEFT JOIN chat_media media ON media.message_id=message.id
         WHERE message.sender_id=? AND message.client_id=?`).get(id, clientId);
-      if (existing && (existing.recipient_id !== peerId || existing.body !== text ||
+      if (existing?.deleted_at) fail(410, 'CHAT_MESSAGE_DELETED', 'Это сообщение было удалено.');
+      if (existing && (existing.recipient_id !== peerId || (existing.original_body_hash ?? digest(existing.body)) !== digest(text) ||
           existing.mime_type !== mimeType || existing.content_hash !== contentHash)) {
         fail(409, 'CHAT_MESSAGE_CONFLICT', 'Идентификатор уже использован для другого сообщения.');
       }
@@ -760,20 +858,18 @@ const server = createServer(async (req, res) => {
       const sentAt = existing?.sent_at ?? nowIso();
       let messageId = existing?.id;
       if (!existing) {
-        db.exec('BEGIN IMMEDIATE');
-        try {
-          messageId = Number(db.prepare(
+        messageId = writeChatChange(() => {
+          const newId = Number(db.prepare(
             'INSERT INTO chat_messages(sender_id, recipient_id, client_id, body, sent_at) VALUES(?,?,?,?,?)'
           ).run(id, peerId, clientId, text, sentAt).lastInsertRowid);
-          if (content) db.prepare('INSERT INTO chat_media VALUES(?,?,?,?)').run(messageId, mimeType, contentHash, content);
-          db.exec('COMMIT');
-        } catch (error) {
-          db.exec('ROLLBACK');
-          throw error;
-        }
+          if (content) db.prepare('INSERT INTO chat_media VALUES(?,?,?,?)').run(newId, mimeType, contentHash, content);
+          recordChatChange.run(newId);
+          return newId;
+        });
       }
       return send(res, existing ? 200 : 201, { message: chatMessage({
-        ...peer, id: messageId, sender_id: id, peer_id: peerId, body: text, sent_at: sentAt, mime_type: mimeType,
+        ...peer, id: messageId, sender_id: id, peer_id: peerId, body: existing?.body ?? text, sent_at: sentAt, mime_type: mimeType,
+        edited_at: existing?.edited_at, revision: chatRevision.get(messageId).revision,
       }) });
     }
 

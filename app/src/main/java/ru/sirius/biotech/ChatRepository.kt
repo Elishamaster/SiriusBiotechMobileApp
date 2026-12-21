@@ -5,10 +5,14 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import android.util.LruCache
+import androidx.compose.ui.graphics.ImageBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -39,6 +43,9 @@ internal data class ChatMessage(
     val text: String,
     val sentAt: String,
     val mediaType: String? = null,
+    val editedAt: String? = null,
+    val revision: Long = 0,
+    val deleted: Boolean = false,
 ) {
     companion object {
         fun fromJson(json: JSONObject): ChatMessage {
@@ -48,29 +55,37 @@ internal data class ChatMessage(
                 ChatPeer(peer.getString("id"), peer.getString("fullName"), peer.getString("organization"), peer.getBoolean("hasAvatar")),
                 json.getString("text"), json.getString("sentAt"),
                 json.optString("mediaType").takeIf(String::isNotBlank),
+                json.optString("editedAt").takeIf(String::isNotBlank),
+                json.optLong("revision"), json.optBoolean("deleted"),
             )
         }
     }
 }
 
 internal data class ChatPage(val messages: List<ChatMessage>, val hasMore: Boolean)
+internal data class ChatChanges(val messages: List<ChatMessage>, val hasMore: Boolean, val nextAfter: Long)
 
 internal class ChatRepository(context: Context, private val account: AccountSession) {
+    private val appContext = context.applicationContext
     private val cache = ChatCache.get(context)
+    private val thumbnailSlots = Semaphore(3)
+    private val thumbnails = object : LruCache<Long, ImageBitmap>(12 * 1024 * 1024) {
+        override fun sizeOf(key: Long, value: ImageBitmap): Int = value.width * value.height * 4
+    }
     private val changes = MutableStateFlow(0)
     val revision = changes.asStateFlow()
 
     suspend fun inbox(): List<ChatMessage> = withContext(Dispatchers.IO) {
         cache.readableDatabase.rawQuery(
-            """SELECT * FROM messages WHERE account_id=? AND id IN
-                (SELECT MAX(id) FROM messages WHERE account_id=? GROUP BY peer_id) ORDER BY id DESC""",
+            """SELECT * FROM messages WHERE account_id=? AND deleted=0 AND id IN
+                (SELECT MAX(id) FROM messages WHERE account_id=? AND deleted=0 GROUP BY peer_id) ORDER BY id DESC""",
             arrayOf(account.id, account.id),
         ).use { it.messages() }
     }
 
     suspend fun history(peerId: String, limit: Int): ChatPage = withContext(Dispatchers.IO) {
         val messages = cache.readableDatabase.rawQuery(
-            "SELECT * FROM messages WHERE account_id=? AND peer_id=? ORDER BY id DESC LIMIT ?",
+            "SELECT * FROM messages WHERE account_id=? AND peer_id=? AND deleted=0 ORDER BY id DESC LIMIT ?",
             arrayOf(account.id, peerId, (limit + 1).toString()),
         ).use { it.messages() }
         ChatPage(messages.take(limit), messages.size > limit)
@@ -82,9 +97,9 @@ internal class ChatRepository(context: Context, private val account: AccountSess
                 .use { if (it.moveToFirst()) it.getLong(0) else 0L }
         }
         do {
-            val page = AccountApi.chatMessages(account.token, after)
-            if (page.messages.isEmpty()) return
-            after = page.messages.last().id
+            val page = AccountApi.chatChanges(account.token, after)
+            if (page.nextAfter <= after) return
+            after = page.nextAfter
             save(page.messages, after)
         } while (page.hasMore)
     }
@@ -99,12 +114,40 @@ internal class ChatRepository(context: Context, private val account: AccountSess
         AccountApi.downloadChatMedia(account.token, messageId, mimeType, destination)
     }
 
+    suspend fun thumbnail(message: ChatMessage): ImageBitmap = thumbnailSlots.withPermit {
+        thumbnails.get(message.id)?.let { return@withPermit it }
+        withContext(Dispatchers.IO) {
+            val file = File.createTempFile("chat-thumb-", null, appContext.cacheDir)
+            try {
+                downloadMedia(message.id, checkNotNull(message.mediaType), file)
+                decodeChatImage(file, maxSide = 720).also { thumbnails.put(message.id, it) }
+            } finally {
+                file.delete()
+            }
+        }
+    }
+
+    suspend fun edit(message: ChatMessage, text: String) {
+        save(listOf(AccountApi.editChatMessage(account.token, message.id, text, message.revision)))
+    }
+
+    suspend fun delete(messageId: Long) {
+        save(listOf(AccountApi.deleteChatMessage(account.token, messageId)))
+    }
+
     private suspend fun save(messages: List<ChatMessage>, cursor: Long? = null) {
         withContext(Dispatchers.IO) {
             val db = cache.writableDatabase
+            var changed = false
             db.beginTransaction()
             try {
                 for (message in messages) {
+                    val current = db.rawQuery(
+                        "SELECT change_revision FROM messages WHERE account_id=? AND id=?",
+                        arrayOf(account.id, message.id.toString()),
+                    ).use { if (it.moveToFirst()) it.getLong(0) else -1L }
+                    if (current >= message.revision) continue
+                    if (message.deleted) thumbnails.remove(message.id)
                     db.replaceOrThrow("messages", null, ContentValues().apply {
                         put("account_id", account.id)
                         put("id", message.id)
@@ -116,7 +159,11 @@ internal class ChatRepository(context: Context, private val account: AccountSess
                         put("body", message.text)
                         put("sent_at", message.sentAt)
                         put("media_type", message.mediaType)
+                        put("edited_at", message.editedAt)
+                        put("change_revision", message.revision)
+                        put("deleted", message.deleted)
                     })
+                    changed = true
                 }
                 if (cursor != null) {
                     db.execSQL("INSERT OR IGNORE INTO sync_state(account_id,last_id) VALUES(?,?)", arrayOf(account.id, cursor))
@@ -126,7 +173,7 @@ internal class ChatRepository(context: Context, private val account: AccountSess
             } finally {
                 db.endTransaction()
             }
-            changes.update { it + 1 }
+            if (changed) changes.update { it + 1 }
         }
     }
 
@@ -140,11 +187,13 @@ internal class ChatRepository(context: Context, private val account: AccountSess
         val body = getColumnIndexOrThrow("body")
         val sentAt = getColumnIndexOrThrow("sent_at")
         val mediaType = getColumnIndexOrThrow("media_type")
+        val editedAt = getColumnIndexOrThrow("edited_at")
+        val revision = getColumnIndexOrThrow("change_revision")
         return buildList {
             while (moveToNext()) add(ChatMessage(
                 getLong(id), getString(sender),
                 ChatPeer(getString(peerId), getString(peerName), getString(peerOrganization), getInt(peerHasAvatar) != 0),
-                getString(body), getString(sentAt), getString(mediaType),
+                getString(body), getString(sentAt), getString(mediaType), getString(editedAt), getLong(revision),
             ))
         }
     }
@@ -165,13 +214,14 @@ internal class ChatRepository(context: Context, private val account: AccountSess
 }
 
 private class ChatCache(context: Context) : SQLiteOpenHelper(
-    context, File(context.noBackupFilesDir, "chats.sqlite").absolutePath, null, 2,
+    context, File(context.noBackupFilesDir, "chats.sqlite").absolutePath, null, 3,
 ) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE messages(
             account_id TEXT NOT NULL, id INTEGER NOT NULL, sender_id TEXT NOT NULL,
             peer_id TEXT NOT NULL, peer_name TEXT NOT NULL, peer_organization TEXT NOT NULL,
             peer_has_avatar INTEGER NOT NULL, body TEXT NOT NULL, sent_at TEXT NOT NULL, media_type TEXT,
+            edited_at TEXT, change_revision INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(account_id, id))""")
         db.execSQL("CREATE INDEX messages_by_peer ON messages(account_id, peer_id, id)")
         db.execSQL("CREATE TABLE sync_state(account_id TEXT PRIMARY KEY, last_id INTEGER NOT NULL)")
@@ -179,6 +229,13 @@ private class ChatCache(context: Context) : SQLiteOpenHelper(
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) db.execSQL("ALTER TABLE messages ADD COLUMN media_type TEXT")
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE messages ADD COLUMN edited_at TEXT")
+            db.execSQL("ALTER TABLE messages ADD COLUMN change_revision INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
+            // Existing devices were tracking message IDs. Replay once using the change sequence.
+            db.execSQL("UPDATE sync_state SET last_id=0")
+        }
     }
 
     companion object {
