@@ -94,4 +94,40 @@ test('private chat history persists, paginates, and can be retrieved only by its
   await stop();
   base = await start();
   assert.deepEqual(await (await read(alice, page.messages.at(-1).id)).json(), next);
+
+  const mediaId = randomUUID();
+  const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+b2kcAAAAASUVORK5CYII=', 'base64');
+  const upload = (from, data, type = 'image/png', id = mediaId) =>
+    fetch(`${base}/${bob.id}/messages/media?clientId=${id}`, {
+      method: 'POST', headers: { ...headers(from), 'Content-Type': type }, body: data,
+    });
+  const download = (user, id) => fetch(`${base}/media/${id}`, { headers: user ? headers(user) : {} });
+  assert.equal((await upload(incomplete, image)).status, 403);
+  assert.equal((await upload(alice, image, 'text/html')).status, 415);
+  assert.equal((await upload(alice, Buffer.alloc(0))).status, 400);
+  assert.equal((await upload(alice, Buffer.alloc(20 * 1024 * 1024 + 1), 'video/mp4')).status, 413);
+
+  const uploadResponse = await upload(alice, image);
+  assert.equal(uploadResponse.status, 201);
+  const attachment = (await uploadResponse.json()).message;
+  assert.equal(attachment.mediaType, 'image/png');
+  assert.equal(attachment.text, '');
+  assert.equal((await upload(alice, image)).status, 200);
+  assert.equal((await upload(alice, Buffer.concat([image, Buffer.from([0])]))).status, 409);
+  assert.equal((await send(alice, bob, 'Текст', mediaId)).status, 409);
+  assert.equal((await download(null, attachment.id)).status, 401);
+  assert.equal((await download(carol, attachment.id)).status, 404);
+  assert.equal((await download(bob, message.id)).status, 404);
+
+  await stop();
+  base = await start();
+  for (const user of [alice, bob]) {
+    const synced = await (await read(user, attachment.id - 1)).json();
+    assert.equal(synced.messages.length, 1);
+    assert.equal(synced.messages[0].mediaType, 'image/png');
+    const result = await download(user, attachment.id);
+    assert.equal(result.status, 200);
+    assert.equal(result.headers.get('content-type'), 'image/png');
+    assert.deepEqual(Buffer.from(await result.arrayBuffer()), image);
+  }
 });

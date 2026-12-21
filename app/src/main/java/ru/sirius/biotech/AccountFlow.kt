@@ -52,6 +52,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -164,6 +165,7 @@ internal object AccountApi {
     private suspend fun request(
         path: String, method: String = "GET", body: JSONObject? = null, token: String? = null,
         responseTimeout: Int = 8_000,
+        upload: ChatUpload? = null,
     ): JSONObject = withContext(Dispatchers.IO) {
         val connection = (URL(baseUrl + path.trimStart('/')).openConnection() as HttpURLConnection).apply {
             requestMethod = method
@@ -173,9 +175,17 @@ internal object AccountApi {
             setRequestProperty("Accept", "application/json")
             if (token != null) setRequestProperty("Authorization", "Bearer $token")
             if (body != null) { doOutput = true; setRequestProperty("Content-Type", "application/json; charset=utf-8") }
+            if (upload != null) {
+                doOutput = true
+                setRequestProperty("Content-Type", upload.mimeType)
+                setFixedLengthStreamingMode(upload.file.length())
+            }
         }
         try {
             if (body != null) connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            if (upload != null) connection.outputStream.use { output ->
+                upload.file.inputStream().use { it.copyChatMediaTo(output) }
+            }
             val status = connection.responseCode
             if (status in 300..399) throw ApiException(status, "Ошибка сервера ($status).")
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
@@ -242,6 +252,31 @@ internal object AccountApi {
         val body = JSONObject().put("text", text).put("clientId", clientId)
         return ChatMessage.fromJson(request("api/v1/chats/$peerId/messages", "POST", body, token).getJSONObject("message"))
     }
+
+    suspend fun sendChatMedia(token: String, peerId: String, upload: ChatUpload, clientId: String): ChatMessage {
+        val path = "api/v1/chats/$peerId/messages/media?clientId=${Uri.encode(clientId)}"
+        return ChatMessage.fromJson(
+            request(path, "POST", token = token, responseTimeout = 30_000, upload = upload).getJSONObject("message"),
+        )
+    }
+
+    suspend fun downloadChatMedia(token: String, messageId: Long, mimeType: String, destination: File) =
+        withContext(Dispatchers.IO) {
+            val connection = (URL(baseUrl + "api/v1/chats/media/$messageId").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 8_000
+                readTimeout = 30_000
+                instanceFollowRedirects = false
+                setRequestProperty("Authorization", "Bearer $token")
+            }
+            try {
+                val status = connection.responseCode
+                if (status != 200) throw ApiException(status, "Не удалось загрузить вложение.")
+                if (connection.contentType != mimeType) throw ChatMediaException("Формат вложения изменился.")
+                connection.inputStream.use { input -> destination.outputStream().use { input.copyChatMediaTo(it) } }
+            } finally {
+                connection.disconnect()
+            }
+        }
 
     suspend fun meetings(token: String): List<Meeting> = withContext(Dispatchers.Default) {
         val rows = request("api/v1/meetings", token = token).getJSONArray("meetings")

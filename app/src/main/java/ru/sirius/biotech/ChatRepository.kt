@@ -38,6 +38,7 @@ internal data class ChatMessage(
     val peer: ChatPeer,
     val text: String,
     val sentAt: String,
+    val mediaType: String? = null,
 ) {
     companion object {
         fun fromJson(json: JSONObject): ChatMessage {
@@ -46,6 +47,7 @@ internal data class ChatMessage(
                 json.getLong("id"), json.getString("senderId"),
                 ChatPeer(peer.getString("id"), peer.getString("fullName"), peer.getString("organization"), peer.getBoolean("hasAvatar")),
                 json.getString("text"), json.getString("sentAt"),
+                json.optString("mediaType").takeIf(String::isNotBlank),
             )
         }
     }
@@ -87,9 +89,14 @@ internal class ChatRepository(context: Context, private val account: AccountSess
         } while (page.hasMore)
     }
 
-    suspend fun send(peerId: String, text: String, clientId: String) {
-        val message = AccountApi.sendChatMessage(account.token, peerId, text, clientId)
+    suspend fun send(peerId: String, text: String, clientId: String, upload: ChatUpload? = null) {
+        val message = if (upload == null) AccountApi.sendChatMessage(account.token, peerId, text, clientId)
+        else AccountApi.sendChatMedia(account.token, peerId, upload, clientId)
         save(listOf(message))
+    }
+
+    suspend fun downloadMedia(messageId: Long, mimeType: String, destination: File) {
+        AccountApi.downloadChatMedia(account.token, messageId, mimeType, destination)
     }
 
     private suspend fun save(messages: List<ChatMessage>, cursor: Long? = null) {
@@ -108,6 +115,7 @@ internal class ChatRepository(context: Context, private val account: AccountSess
                         put("peer_has_avatar", message.peer.hasAvatar)
                         put("body", message.text)
                         put("sent_at", message.sentAt)
+                        put("media_type", message.mediaType)
                     })
                 }
                 if (cursor != null) {
@@ -131,11 +139,12 @@ internal class ChatRepository(context: Context, private val account: AccountSess
         val peerHasAvatar = getColumnIndexOrThrow("peer_has_avatar")
         val body = getColumnIndexOrThrow("body")
         val sentAt = getColumnIndexOrThrow("sent_at")
+        val mediaType = getColumnIndexOrThrow("media_type")
         return buildList {
             while (moveToNext()) add(ChatMessage(
                 getLong(id), getString(sender),
                 ChatPeer(getString(peerId), getString(peerName), getString(peerOrganization), getInt(peerHasAvatar) != 0),
-                getString(body), getString(sentAt),
+                getString(body), getString(sentAt), getString(mediaType),
             ))
         }
     }
@@ -156,19 +165,21 @@ internal class ChatRepository(context: Context, private val account: AccountSess
 }
 
 private class ChatCache(context: Context) : SQLiteOpenHelper(
-    context, File(context.noBackupFilesDir, "chats.sqlite").absolutePath, null, 1,
+    context, File(context.noBackupFilesDir, "chats.sqlite").absolutePath, null, 2,
 ) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE messages(
             account_id TEXT NOT NULL, id INTEGER NOT NULL, sender_id TEXT NOT NULL,
             peer_id TEXT NOT NULL, peer_name TEXT NOT NULL, peer_organization TEXT NOT NULL,
-            peer_has_avatar INTEGER NOT NULL, body TEXT NOT NULL, sent_at TEXT NOT NULL,
+            peer_has_avatar INTEGER NOT NULL, body TEXT NOT NULL, sent_at TEXT NOT NULL, media_type TEXT,
             PRIMARY KEY(account_id, id))""")
         db.execSQL("CREATE INDEX messages_by_peer ON messages(account_id, peer_id, id)")
         db.execSQL("CREATE TABLE sync_state(account_id TEXT PRIMARY KEY, last_id INTEGER NOT NULL)")
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) db.execSQL("ALTER TABLE messages ADD COLUMN media_type TEXT")
+    }
 
     companion object {
         private var instance: ChatCache? = null

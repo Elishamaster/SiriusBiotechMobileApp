@@ -1,6 +1,8 @@
 package ru.sirius.biotech
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -11,6 +13,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
@@ -19,6 +23,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -145,7 +150,8 @@ private fun ChatRow(message: ChatMessage, onClick: () -> Unit) {
         PeerAvatar(message.peer, 48)
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
             Text(message.peer.name, color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-            Text(message.text, color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val preview = message.mediaType?.let { ChatMediaKind.fromMimeType(it)?.label ?: "Вложение" } ?: message.text
+            Text(preview, color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Text(chatTimestamp(message.sentAt), color = Muted, fontSize = 10.sp)
     }
@@ -163,6 +169,7 @@ internal fun ChatScreen(
     BackHandler(onBack = onBack)
     val revision by repository.revision.collectAsState()
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val listState = rememberLazyListState()
     var limit by rememberSaveable { mutableIntStateOf(50) }
     var page by remember(repository, peer.id) { mutableStateOf<ChatPage?>(null) }
@@ -171,6 +178,30 @@ internal fun ChatScreen(
     var sending by remember { mutableStateOf(false) }
     var draft by rememberSaveable { mutableStateOf("") }
     var clientId by rememberSaveable { mutableStateOf<String?>(null) }
+    var upload by remember { mutableStateOf<ChatUpload?>(null) }
+    var uploadId by remember { mutableStateOf<String?>(null) }
+    var preparing by remember { mutableStateOf(false) }
+    var openMedia by remember { mutableStateOf<ChatMessage?>(null) }
+    val uploadFile = upload?.file
+    DisposableEffect(uploadFile) { onDispose { uploadFile?.delete() } }
+    val pickMedia = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            preparing = true
+            sendError = null
+            scope.launch {
+                try {
+                    upload = prepareChatUpload(context, uri)
+                    uploadId = UUID.randomUUID().toString()
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    sendError = (error as? ChatMediaException)?.message ?: "Не удалось прочитать файл."
+                } finally {
+                    preparing = false
+                }
+            }
+        }
+    }
 
     LaunchedEffect(repository, peer.id, revision, limit) {
         try {
@@ -209,7 +240,9 @@ internal fun ChatScreen(
             Modifier.weight(1f).fillMaxWidth(), state = listState, reverseLayout = true,
             contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            items(page?.messages.orEmpty(), key = { it.id }) { MessageBubble(it, it.senderId == accountId) }
+            items(page?.messages.orEmpty(), key = { it.id }) { message ->
+                MessageBubble(message, message.senderId == accountId) { openMedia = message }
+            }
             if (page?.hasMore == true) {
                 item {
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -219,38 +252,67 @@ internal fun ChatScreen(
             }
         }
         sendError?.let { ChatStatus(it) }
+        if (preparing) LinearProgressIndicator(Modifier.fillMaxWidth())
+        upload?.let { pending ->
+            val kind = ChatMediaKind.fromMimeType(pending.mimeType)
+            Row(
+                Modifier.fillMaxWidth().background(Color.White).padding(start = 16.dp, end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (kind != null) ChatMediaIcon(kind, Teal)
+                Text(kind?.label ?: "Вложение", Modifier.weight(1f), color = Ink)
+                IconButton(enabled = !sending && !preparing, onClick = {
+                    upload = null
+                    uploadId = null
+                    sendError = null
+                }) { Icon(Icons.Default.Close, "Удалить вложение из сообщения", tint = Muted) }
+            }
+        }
         Row(
             Modifier.fillMaxWidth().background(Color.White).padding(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            IconButton(
+                enabled = !sending && !preparing,
+                onClick = { pickMedia.launch(ChatMediaKind.acceptedMimeTypes) },
+            ) { Icon(Icons.Default.AttachFile, "Прикрепить медиафайл", tint = Teal) }
             OutlinedTextField(
                 value = draft, onValueChange = {
                     draft = it.take(CHAT_MESSAGE_LIMIT)
                     clientId = null
                     sendError = null
                 },
-                enabled = !sending, placeholder = { Text("Сообщение…", fontSize = 13.sp) },
+                enabled = !sending && upload == null, placeholder = { Text("Сообщение…", fontSize = 13.sp) },
                 shape = RoundedCornerShape(18.dp), modifier = Modifier.weight(1f), maxLines = 4,
                 colors = OutlinedTextFieldDefaults.colors(unfocusedBorderColor = Line, focusedBorderColor = Teal),
             )
             IconButton(
-                enabled = draft.isNotBlank() && !sending,
+                enabled = (upload != null || draft.isNotBlank()) && !sending && !preparing,
                 onClick = {
-                    val requestId = clientId ?: UUID.randomUUID().toString().also { clientId = it }
+                    val pending = upload
+                    val requestId = if (pending != null) checkNotNull(uploadId)
+                    else clientId ?: UUID.randomUUID().toString().also { clientId = it }
                     val text = draft.trim()
                     sending = true
                     sendError = null
                     scope.launch {
                         try {
-                            repository.send(peer.id, text, requestId)
-                            draft = ""
-                            clientId = null
+                            repository.send(peer.id, text, requestId, pending)
+                            if (pending == null) {
+                                draft = ""
+                                clientId = null
+                            } else {
+                                upload = null
+                                uploadId = null
+                            }
                         } catch (error: CancellationException) {
                             throw error
                         } catch (error: Exception) {
                             val apiError = error as? ApiException
                             if (apiError?.status == 401) onSessionExpired()
-                            else sendError = apiError?.message ?: "Не удалось отправить. Нажмите ещё раз, чтобы повторить."
+                            else sendError = apiError?.message ?: (error as? ChatMediaException)?.message
+                                ?: "Не удалось отправить. Нажмите ещё раз, чтобы повторить."
                         } finally {
                             sending = false
                         }
@@ -258,18 +320,37 @@ internal fun ChatScreen(
                 },
             ) {
                 if (sending) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                else Icon(Icons.AutoMirrored.Filled.Send, "Отправить", tint = if (draft.isNotBlank()) Teal else Muted)
+                else Icon(Icons.AutoMirrored.Filled.Send, "Отправить", tint = if (upload != null || draft.isNotBlank()) Teal else Muted)
             }
+        }
+    }
+    openMedia?.let { message ->
+        ChatMediaKind.fromMimeType(message.mediaType)?.let { kind ->
+            ChatMediaDialog(message, kind, repository, onClose = { openMedia = null }, onSessionExpired)
         }
     }
 }
 
 @Composable
-private fun MessageBubble(message: ChatMessage, mine: Boolean) {
+private fun MessageBubble(message: ChatMessage, mine: Boolean, onOpenMedia: () -> Unit) {
+    val foreground = if (mine) Color.White else Ink
+    val kind = ChatMediaKind.fromMimeType(message.mediaType)
     Column(Modifier.fillMaxWidth(), horizontalAlignment = if (mine) Alignment.End else Alignment.Start) {
         Surface(color = if (mine) Teal else Color.White, shape = RoundedCornerShape(18.dp), shadowElevation = 1.dp) {
-            Text(message.text, Modifier.widthIn(max = 285.dp).padding(horizontal = 14.dp, vertical = 10.dp),
-                color = if (mine) Color.White else Ink, fontSize = 13.sp, lineHeight = 19.sp)
+            if (kind == null) {
+                Text(message.text.ifBlank { "Вложение недоступно" }, Modifier.widthIn(max = 285.dp).padding(horizontal = 14.dp, vertical = 10.dp),
+                    color = foreground, fontSize = 13.sp, lineHeight = 19.sp)
+            } else {
+                Row(
+                    Modifier.clickable(onClickLabel = "Открыть вложение", onClick = onOpenMedia)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ChatMediaIcon(kind, foreground)
+                    Text(kind.label, color = foreground, fontSize = 13.sp)
+                }
+            }
         }
         Text(chatTimestamp(message.sentAt), Modifier.padding(top = 3.dp, start = 4.dp, end = 4.dp), color = Muted, fontSize = 10.sp)
     }

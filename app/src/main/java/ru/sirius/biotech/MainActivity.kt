@@ -372,7 +372,7 @@ internal fun MainExperience(
 @Composable private fun TopBar(initials: String, avatarBytes: ByteArray?, onProfile: () -> Unit, onNotifications: () -> Unit) {
     Row(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 20.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) { Text("SIRIUS", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Teal, letterSpacing = 2.sp); Text("BIOTECH", fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = Ink, letterSpacing = 1.sp) }
-        IconButton(onClick = onNotifications) { BadgedBox(badge = { Badge { Text("2") } }) { Icon(Icons.Default.NotificationsNone, "Уведомления", tint = Ink) } }
+        IconButton(onClick = onNotifications) { BadgedBox(badge = { Badge { Text("1") } }) { Icon(Icons.Default.NotificationsNone, "Уведомления", tint = Ink) } }
         UserAvatar(avatarBytes, initials, 38, Modifier.clickable(onClick = onProfile))
     }
 }
@@ -384,12 +384,13 @@ internal fun MainExperience(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 private fun RefreshableList(
     refresh: RefreshState,
     onRefresh: () -> Unit,
     spacing: Dp = 10.dp,
+    overscrollEnabled: Boolean = true,
     content: LazyListScope.() -> Unit,
 ) {
     val state = rememberPullToRefreshState()
@@ -400,12 +401,15 @@ private fun RefreshableList(
         enabled = refresh != RefreshState.Background,
         onRefresh = onRefresh,
     )) {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(spacing),
-            content = content,
-        )
+        val overscroll = LocalOverscrollConfiguration.current
+        CompositionLocalProvider(LocalOverscrollConfiguration provides overscroll.takeIf { overscrollEnabled }) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(spacing),
+                content = content,
+            )
+        }
         PullToRefreshDefaults.Indicator(
             state = state, isRefreshing = manual, modifier = Modifier.align(Alignment.TopCenter),
             containerColor = Color.White, color = Teal,
@@ -414,7 +418,7 @@ private fun RefreshableList(
 }
 
 @Composable private fun FeedScreen(posts: List<Post>, loading: Boolean, error: String?, refresh: RefreshState, onRefresh: () -> Unit, onPeople: () -> Unit) {
-    RefreshableList(refresh, onRefresh, spacing = 14.dp) {
+    RefreshableList(refresh, onRefresh, spacing = 14.dp, overscrollEnabled = false) {
         item {
             Column(Modifier.padding(horizontal = 16.dp)) {
                 Card(shape = RoundedCornerShape(25.dp), colors = CardDefaults.cardColors(containerColor = Ink)) {
@@ -439,8 +443,6 @@ private fun RefreshableList(
         }
         items(posts, contentType = { "post" }) { post -> PostCard(post) }
         if (!loading && error == null && posts.isEmpty()) item { EmptyState("Новостей пока нет", "Опубликованные записи из панели появятся здесь автоматически.", Icons.Default.DynamicFeed) }
-        item { Text("Рекомендации для вас", Modifier.padding(start = 20.dp, top = 4.dp), fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Ink) }
-        item { RecommendationCard(person = people[1], onClick = onPeople) }
     }
 }
 
@@ -548,12 +550,6 @@ private fun PersonCard(person: Person, onClick: () -> Unit) {
                 for (index in 0 until minOf(3, person.tags.size)) Tag(person.tags[index])
             }
         }
-    }
-}
-
-@Composable private fun RecommendationCard(person: Person, onClick: () -> Unit) {
-    Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp).clickable(onClick = onClick), shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
-        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) { Avatar(person.initials, person.color, 46); Spacer(Modifier.width(12.dp)); Column(Modifier.weight(1f)) { Text("Может быть полезно", color = Teal, fontSize = 10.sp, fontWeight = FontWeight.Bold); Text(person.name, color = Ink, fontWeight = FontWeight.Bold); Text("Общие интересы: инвестиции, биотех", color = Muted, fontSize = 11.sp) }; Icon(Icons.Default.ArrowForward, null, tint = Teal) }
     }
 }
 
@@ -773,7 +769,7 @@ private fun ProfileScreen(
 @Composable private fun ProfileField(label: String, value: String) { Column { Text(label.uppercase(), fontSize = 9.sp, color = Muted, fontWeight = FontWeight.Bold, letterSpacing = 1.sp); Text(value, Modifier.padding(top = 3.dp), color = Ink, fontSize = 13.sp) } }
 @Composable private fun SettingsRow(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String) { Row(Modifier.fillMaxWidth().clickable {}.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) { Icon(icon, null, tint = Teal, modifier = Modifier.size(20.dp)); Text(label, Modifier.weight(1f).padding(start = 11.dp), color = Ink, fontSize = 13.sp); Icon(Icons.Default.ChevronRight, null, tint = Muted, modifier = Modifier.size(18.dp)) } }
 
-@Composable private fun NotificationsScreen(onBack: () -> Unit) { Column(Modifier.fillMaxSize()) { ScreenTitle("Уведомления", "Всё важное в одном месте", trailing = { IconButton(onClick = onBack) { Icon(Icons.Default.Close, "Закрыть") } }); listOf("Новая сессия добавлена в программу", "Михаил Соколов написал вам").forEachIndexed { i, text -> Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp), shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Row(Modifier.padding(15.dp), verticalAlignment = Alignment.CenterVertically) { Icon(listOf(Icons.Default.Campaign, Icons.Default.ChatBubbleOutline)[i], null, tint = Teal); Column(Modifier.padding(start = 11.dp)) { Text(text, color = Ink, fontSize = 13.sp); Text("Вчера", color = Muted, fontSize = 10.sp, modifier = Modifier.padding(top = 4.dp)) } } } } } }
+@Composable private fun NotificationsScreen(onBack: () -> Unit) { Column(Modifier.fillMaxSize()) { ScreenTitle("Уведомления", "Всё важное в одном месте", trailing = { IconButton(onClick = onBack) { Icon(Icons.Default.Close, "Закрыть") } }); listOf("Новая сессия добавлена в программу").forEachIndexed { i, text -> Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 5.dp), shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Row(Modifier.padding(15.dp), verticalAlignment = Alignment.CenterVertically) { Icon(listOf(Icons.Default.Campaign)[i], null, tint = Teal); Column(Modifier.padding(start = 11.dp)) { Text(text, color = Ink, fontSize = 13.sp); Text("Вчера", color = Muted, fontSize = 10.sp, modifier = Modifier.padding(top = 4.dp)) } } } } } }
 
 @Composable internal fun EmptyState(title: String, text: String, icon: androidx.compose.ui.graphics.vector.ImageVector, onAction: (() -> Unit)? = null) { Column(Modifier.fillMaxWidth().padding(horizontal = 30.dp).padding(top = 54.dp), horizontalAlignment = Alignment.CenterHorizontally) { Box(Modifier.size(66.dp).clip(CircleShape).background(Mint), Alignment.Center) { Icon(icon, null, tint = Teal, modifier = Modifier.size(30.dp)) }; Text(title, Modifier.padding(top = 15.dp), fontWeight = FontWeight.Bold, color = Ink, fontSize = 17.sp); Text(text, Modifier.padding(top = 6.dp), color = Muted, fontSize = 13.sp, lineHeight = 19.sp); if (onAction != null) Button(onClick = onAction, Modifier.padding(top = 16.dp), shape = RoundedCornerShape(12.dp)) { Text("Найти участников") } } }
 @Composable private fun Avatar(initials: String, color: Color, size: Int) { Box(Modifier.size(size.dp).clip(CircleShape).background(color), contentAlignment = Alignment.Center) { Text(initials, fontSize = (size / 3.3).sp, color = Ink, fontWeight = FontWeight.Bold) } }

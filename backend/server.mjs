@@ -66,6 +66,12 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_chat_sender ON chat_messages(sender_id, id);
 CREATE INDEX IF NOT EXISTS idx_chat_recipient ON chat_messages(recipient_id, id);
+CREATE TABLE IF NOT EXISTS chat_media (
+  message_id INTEGER PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE,
+  mime_type TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  content BLOB NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_users_status ON users(account_status);
 `);
@@ -139,15 +145,25 @@ function sendError(res, error) {
   if (status === 500) console.error(error);
   return send(res, status, { error: { code, message } });
 }
-async function readJson(req, maxBytes = 64 * 1024) {
+async function readBody(req, maxBytes) {
+  if (Number(req.headers['content-length']) > maxBytes) {
+    req.resume();
+    fail(413, 'BODY_TOO_LARGE', 'Запрос слишком большой.');
+  }
   const chunks = [];
   let size = 0;
-  for await (const chunk of req) {
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > maxBytes) fail(413, 'BODY_TOO_LARGE', 'Запрос слишком большой.');
+    if (size > maxBytes) {
+      req.resume();
+      fail(413, 'BODY_TOO_LARGE', 'Запрос слишком большой.');
+    }
     chunks.push(chunk);
   }
-  const raw = Buffer.concat(chunks).toString('utf8');
+  return Buffer.concat(chunks, size);
+}
+async function readJson(req, maxBytes = 64 * 1024) {
+  const raw = (await readBody(req, maxBytes)).toString('utf8');
   try { return raw ? JSON.parse(raw) : {}; }
   catch { fail(400, 'INVALID_JSON', 'Не удалось прочитать данные запроса.'); }
 }
@@ -241,6 +257,12 @@ function bundle(user) {
 }
 
 const chatPageSize = 100;
+const chatMediaLimit = 20 * 1024 * 1024;
+const chatMediaTypes = new Set([
+  'image/jpeg', 'image/png', 'image/webp',
+  'video/mp4', 'video/webm',
+  'audio/mpeg', 'audio/mp4', 'audio/aac', 'audio/ogg', 'audio/wav', 'audio/webm',
+]);
 const chatPage = db.prepare(`
   WITH page AS (
     SELECT * FROM (
@@ -251,13 +273,15 @@ const chatPage = db.prepare(`
       FROM chat_messages WHERE recipient_id=? AND id>?
     ) ORDER BY id LIMIT ?
   )
-  SELECT page.*, p.full_name, p.organization, p.avatar_data IS NOT NULL AS has_avatar
+  SELECT page.*, p.full_name, p.organization, p.avatar_data IS NOT NULL AS has_avatar, media.mime_type
   FROM page LEFT JOIN profiles p ON p.user_id=page.peer_id
+  LEFT JOIN chat_media media ON media.message_id=page.id
   ORDER BY page.id
 `);
 function chatMessage(row) {
   return {
     id: row.id, senderId: row.sender_id, text: row.body, sentAt: row.sent_at,
+    ...(row.mime_type ? { mediaType: row.mime_type } : {}),
     peer: {
       id: row.peer_id, fullName: row.full_name || 'Участник недоступен',
       organization: row.organization || '', hasAvatar: Boolean(row.has_avatar),
@@ -684,32 +708,72 @@ const server = createServer(async (req, res) => {
       return send(res, 200, { messages: rows.slice(0, chatPageSize).map(chatMessage), hasMore: rows.length > chatPageSize });
     }
 
-    const chatRoute = /^\/api\/v1\/chats\/([a-f0-9]{32})\/messages$/.exec(path);
+    const chatMediaRoute = /^\/api\/v1\/chats\/media\/(\d+)$/.exec(path);
+    if (req.method === 'GET' && chatMediaRoute) {
+      const { id } = getAuth(req);
+      const messageId = Number(chatMediaRoute[1]);
+      const media = Number.isSafeInteger(messageId) && db.prepare(`
+        SELECT media.mime_type, media.content FROM chat_media media
+        JOIN chat_messages message ON message.id=media.message_id
+        WHERE message.id=? AND (message.sender_id=? OR message.recipient_id=?)`
+      ).get(messageId, id, id);
+      if (!media) fail(404, 'CHAT_MEDIA_NOT_FOUND', 'Вложение недоступно.');
+      res.writeHead(200, {
+        'Content-Type': media.mime_type, 'Content-Length': media.content.length,
+        'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
+      });
+      return res.end(media.content);
+    }
+
+    const chatRoute = /^\/api\/v1\/chats\/([a-f0-9]{32})\/messages(\/media)?$/.exec(path);
     if (req.method === 'POST' && chatRoute) {
-      const body = await readJson(req);
       const { id } = getAuth(req);
       const peerId = chatRoute[1];
-      const text = typeof body?.text === 'string' ? body.text.trim() : '';
-      const clientId = body?.clientId;
-      if (typeof clientId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(clientId) ||
-          !text || text.length > 4000) {
-        fail(400, 'INVALID_CHAT_MESSAGE', 'Сообщение должно содержать от 1 до 4000 символов и иметь идентификатор отправки.');
+      const isMedia = Boolean(chatRoute[2]);
+      const mimeType = isMedia ? req.headers['content-type']?.toLowerCase() : null;
+      if (isMedia && !chatMediaTypes.has(mimeType)) {
+        fail(415, 'CHAT_MEDIA_TYPE_UNSUPPORTED', 'Этот формат вложения не поддерживается.');
       }
-      const existing = db.prepare('SELECT * FROM chat_messages WHERE sender_id=? AND client_id=?').get(id, clientId);
-      if (existing && (existing.recipient_id !== peerId || existing.body !== text)) {
-        fail(409, 'CHAT_MESSAGE_CONFLICT', 'Идентификатор уже использован для другого сообщения.');
+      const body = isMedia ? null : await readJson(req);
+      const text = typeof body?.text === 'string' ? body.text.trim() : '';
+      const clientId = isMedia ? url.searchParams.get('clientId') : body?.clientId;
+      if (typeof clientId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(clientId) ||
+          (!isMedia && (!text || text.length > 4000))) {
+        fail(400, 'INVALID_CHAT_MESSAGE', 'Проверьте идентификатор отправки и длину сообщения.');
       }
       const peer = db.prepare(`SELECT p.full_name, p.organization, p.avatar_data IS NOT NULL AS has_avatar
         FROM profiles p JOIN users u ON u.id=p.user_id WHERE p.user_id=? AND p.completed=1 AND u.account_status='active'`).get(peerId);
+      if (isMedia && (id === peerId || !peer)) fail(404, 'CHAT_PEER_NOT_FOUND', 'Участник недоступен для переписки.');
+      const content = isMedia ? await readBody(req, chatMediaLimit) : null;
+      if (content?.length === 0) fail(400, 'CHAT_MEDIA_EMPTY', 'Файл пуст.');
+      const contentHash = content ? digest(content) : null;
+      const existing = db.prepare(`SELECT message.*, media.mime_type, media.content_hash
+        FROM chat_messages message LEFT JOIN chat_media media ON media.message_id=message.id
+        WHERE message.sender_id=? AND message.client_id=?`).get(id, clientId);
+      if (existing && (existing.recipient_id !== peerId || existing.body !== text ||
+          existing.mime_type !== mimeType || existing.content_hash !== contentHash)) {
+        fail(409, 'CHAT_MESSAGE_CONFLICT', 'Идентификатор уже использован для другого сообщения.');
+      }
       if (!existing && (id === peerId || !peer)) {
         fail(404, 'CHAT_PEER_NOT_FOUND', 'Участник недоступен для переписки.');
       }
       const sentAt = existing?.sent_at ?? nowIso();
-      const messageId = existing?.id ?? Number(db.prepare(
-        'INSERT INTO chat_messages(sender_id, recipient_id, client_id, body, sent_at) VALUES(?,?,?,?,?)'
-      ).run(id, peerId, clientId, text, sentAt).lastInsertRowid);
+      let messageId = existing?.id;
+      if (!existing) {
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          messageId = Number(db.prepare(
+            'INSERT INTO chat_messages(sender_id, recipient_id, client_id, body, sent_at) VALUES(?,?,?,?,?)'
+          ).run(id, peerId, clientId, text, sentAt).lastInsertRowid);
+          if (content) db.prepare('INSERT INTO chat_media VALUES(?,?,?,?)').run(messageId, mimeType, contentHash, content);
+          db.exec('COMMIT');
+        } catch (error) {
+          db.exec('ROLLBACK');
+          throw error;
+        }
+      }
       return send(res, existing ? 200 : 201, { message: chatMessage({
-        ...peer, id: messageId, sender_id: id, peer_id: peerId, body: text, sent_at: sentAt,
+        ...peer, id: messageId, sender_id: id, peer_id: peerId, body: text, sent_at: sentAt, mime_type: mimeType,
       }) });
     }
 
