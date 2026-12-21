@@ -9,7 +9,6 @@ import android.media.MediaPlayer
 import android.net.Uri
 import android.view.SurfaceHolder
 import android.view.SurfaceView
-import android.webkit.MimeTypeMap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -50,14 +49,17 @@ import java.util.UUID
 
 private const val CHAT_MEDIA_LIMIT = 20L * 1024 * 1024
 
-internal enum class ChatMediaKind(val label: String, val mimeTypes: List<String>) {
-    Photo("Фото", listOf("image/jpeg", "image/png", "image/webp")),
-    Video("Видео", listOf("video/mp4", "video/webm")),
-    Audio("Аудио", listOf("audio/mpeg", "audio/mp4", "audio/aac", "audio/ogg", "audio/wav", "audio/webm"));
+internal enum class ChatMediaKind(val label: String, val extensions: Map<String, String>) {
+    Photo("Фото", mapOf("image/jpeg" to "jpg", "image/png" to "png", "image/webp" to "webp")),
+    Video("Видео", mapOf("video/mp4" to "mp4", "video/webm" to "webm")),
+    Audio("Аудио", mapOf(
+        "audio/mpeg" to "mp3", "audio/mp4" to "m4a", "audio/aac" to "aac",
+        "audio/ogg" to "ogg", "audio/wav" to "wav", "audio/webm" to "webm",
+    ));
 
     companion object {
-        fun fromMimeType(mimeType: String?) = entries.firstOrNull { mimeType in it.mimeTypes }
-        val acceptedMimeTypes = entries.flatMap { it.mimeTypes }.toTypedArray()
+        fun fromMimeType(mimeType: String?) = mimeType?.let { type -> entries.firstOrNull { type in it.extensions } }
+        val acceptedMimeTypes = entries.flatMap { it.extensions.keys }.toTypedArray()
     }
 }
 
@@ -65,23 +67,24 @@ internal data class ChatUpload(val file: File, val mimeType: String)
 internal class ChatMediaException(message: String) : IOException(message)
 
 internal fun ChatMessage.attachmentName(): String {
-    val extension = when (mediaType) {
-        "audio/mp4" -> "m4a"
-        "audio/mpeg" -> "mp3"
-        else -> MimeTypeMap.getSingleton().getExtensionFromMimeType(mediaType) ?: "bin"
-    }
+    val extension = mediaType?.let { ChatMediaKind.fromMimeType(it)?.extensions?.get(it) } ?: "bin"
     return "sirius-$id.$extension"
 }
 
 internal suspend fun openChatAudio(context: Context, repository: ChatRepository, message: ChatMessage) {
     val mimeType = checkNotNull(message.mediaType)
     val dir = File(context.cacheDir, "chat-share")
-    val file = File(dir, "${UUID.randomUUID()}-${message.attachmentName()}")
+    val share = File(dir, UUID.randomUUID().toString())
+    val file = File(share, message.attachmentName())
     try {
         withContext(Dispatchers.IO) {
             if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Cannot create share cache")
             val expiry = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
-            dir.listFiles()?.filter { it.isFile && it.lastModified() < expiry }?.forEach { it.delete() }
+            dir.listFiles()?.filter { it.lastModified() < expiry }?.forEach { expired ->
+                expired.listFiles()?.forEach { it.delete() }
+                expired.delete()
+            }
+            if (!share.mkdir()) throw IOException("Cannot prepare shared audio")
             repository.downloadMedia(message.id, mimeType, file)
         }
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.chatfiles", file)
@@ -93,6 +96,7 @@ internal suspend fun openChatAudio(context: Context, repository: ChatRepository,
         context.startActivity(Intent.createChooser(view, "Открыть с помощью…"))
     } catch (error: Exception) {
         file.delete()
+        share.delete()
         throw error
     }
 }
