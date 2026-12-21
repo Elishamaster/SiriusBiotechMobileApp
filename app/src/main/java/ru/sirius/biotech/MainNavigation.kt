@@ -59,19 +59,23 @@ internal fun MainNavigation(selected: MainTab, onSelect: (MainTab) -> Unit) {
             )
         }) {
             MainTab.entries.forEach { tab ->
-                val active = tab == selected
-                val tint by animateColorAsState(if (active) Teal else Color(0xFF49454F), label = "Tab tint")
-                Column(
-                    Modifier.weight(1f).heightIn(min = 80.dp)
-                        .selectable(selected = active, role = Role.Tab, onClick = { onSelect(tab) })
-                        .padding(top = 16.dp, bottom = 8.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Icon(tab.icon, contentDescription = null, modifier = Modifier.size(24.dp), tint = tint)
-                    Spacer(Modifier.height(8.dp))
-                    Text(tab.label, fontSize = 10.sp, lineHeight = 16.sp, color = tint)
-                }
+                TabButton(tab, tab == selected, onSelect)
             }
         }
+    }
+}
+
+@Composable
+private fun RowScope.TabButton(tab: MainTab, active: Boolean, onSelect: (MainTab) -> Unit) {
+    val tint by animateColorAsState(if (active) Teal else Color(0xFF49454F), label = "Tab tint")
+    Column(
+        Modifier.weight(1f).heightIn(min = 80.dp)
+            .selectable(selected = active, role = Role.Tab, onClick = { onSelect(tab) })
+            .padding(top = 16.dp, bottom = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(tab.icon, contentDescription = null, modifier = Modifier.size(24.dp), tint = tint)
+        Spacer(Modifier.height(8.dp))
+        Text(tab.label, fontSize = 10.sp, lineHeight = 16.sp, color = tint)
     }
 }

@@ -11,6 +11,7 @@ internal fun normalizeSearchText(value: String) =
     value.lowercase().replace('ё', 'е').replace(searchSeparators, " ").trim()
 
 internal class ParticipantCatalog(val people: List<Person>) {
+    val chatPeers = people.mapNotNull(ChatPeer::fromPerson)
     val categories = options(people.map { it.category })
     val organizations = options(people.map { it.org })
     val tags = options(people.flatMap { it.tags })

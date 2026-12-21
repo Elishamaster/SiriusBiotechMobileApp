@@ -57,7 +57,10 @@ internal fun ChatsScreen(
 
     var search by rememberSaveable { mutableStateOf("") }
     var newChatOpen by rememberSaveable { mutableStateOf(false) }
-    val entries = inbox.orEmpty().filter { it.peer.matches(search) }
+    val entries = remember(inbox, search) {
+        val query = search.trim()
+        if (query.isEmpty()) inbox.orEmpty() else inbox.orEmpty().filter { it.peer.matches(query) }
+    }
     Column(Modifier.fillMaxSize()) {
         ScreenTitle("Сообщения", "Личные чаты", trailing = {
             IconButton(onClick = { newChatOpen = true; onRefreshParticipants() }) {
@@ -80,7 +83,10 @@ internal fun ChatsScreen(
 
     if (newChatOpen) {
         var recipientSearch by rememberSaveable { mutableStateOf("") }
-        val matches = participants.filter { it.matches(recipientSearch) }
+        val matches = remember(participants, recipientSearch) {
+            val query = recipientSearch.trim()
+            if (query.isEmpty()) participants else participants.filter { it.matches(query) }
+        }
         AlertDialog(
             onDismissRequest = { newChatOpen = false },
             title = { Text("Новое сообщение") },
@@ -113,7 +119,7 @@ internal fun ChatsScreen(
 }
 
 private fun ChatPeer.matches(query: String): Boolean =
-    name.contains(query.trim(), ignoreCase = true) || organization.contains(query.trim(), ignoreCase = true)
+    name.contains(query, ignoreCase = true) || organization.contains(query, ignoreCase = true)
 
 @Composable
 private fun ChatSearch(search: String, onChange: (String) -> Unit, modifier: Modifier) {

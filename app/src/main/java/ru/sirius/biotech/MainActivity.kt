@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -49,6 +50,7 @@ import kotlinx.coroutines.sync.withLock
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlin.math.abs
 
 internal val Ink = Color(0xFF122A3A)
 internal val Muted = Color(0xFF758692)
@@ -93,8 +95,10 @@ internal fun MainExperience(
     var chatWith by remember(account.id) { mutableStateOf<ChatPeer?>(null) }
     var meetingPerson by remember(account.id) { mutableStateOf<Person?>(null) }
     var meetingSection by rememberSaveable(account.id) { mutableStateOf(MeetingSection.Incoming) }
-    val search = remember { mutableStateOf("") }
+    val peopleState = rememberSaveableStateHolder()
     var catalog by remember(account.token) { mutableStateOf<ParticipantCatalog?>(null) }
+    // Keep the filtered rows in memory so the restored scroll offset applies to the right list.
+    val peopleResults = remember(catalog) { mutableStateOf(catalog?.people.orEmpty()) }
     var catalogError by remember(account.token) { mutableStateOf<String?>(null) }
     var catalogRefresh by remember(account.token) { mutableStateOf(RefreshState.Idle) }
     var selectedProgramDate by rememberSaveable(account.id) { mutableStateOf<String?>(null) }
@@ -103,7 +107,7 @@ internal fun MainExperience(
     val programLock = remember(account.token) { Mutex() }
     var savingFavorite by remember(account.token) { mutableStateOf(false) }
     var savedTalks by remember(account.token) { mutableStateOf(emptySet<String>()) }
-    var programSessions by remember(account.token) { mutableStateOf<List<ProgramSession>?>(null) }
+    var programDays by remember(account.token) { mutableStateOf<Map<LocalDate, List<ProgramSession>>?>(null) }
     var programError by remember(account.token) { mutableStateOf<String?>(null) }
     var programRefresh by remember(account.token) { mutableStateOf(RefreshState.Idle) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -136,7 +140,14 @@ internal fun MainExperience(
 
     fun selectTab(tab: MainTab) {
         notificationsOpen = false
-        scope.launch { pager.animateScrollToPage(tab.ordinal, animationSpec = tween(320)) }
+        scope.launch {
+            // A long animated scroll composes and measures unrelated screens mid-transition.
+            if (abs(tab.ordinal - pager.currentPage) > 1) {
+                pager.scrollToPage(tab.ordinal)
+            } else {
+                pager.animateScrollToPage(tab.ordinal, animationSpec = tween(320))
+            }
+        }
     }
 
     LaunchedEffect(pager.settledPage) { focusManager.clearFocus() }
@@ -163,7 +174,7 @@ internal fun MainExperience(
         try {
             programLock.withLock {
                 val program = AccountApi.program(account.token, force)
-                programSessions = program.sessions
+                programDays = program.byDate
                 savedTalks = program.favoriteIds
                 programError = null
             }
@@ -297,11 +308,13 @@ internal fun MainExperience(
                         MainTab.People -> {
                             val current = catalog
                             if (current == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-                            else PeopleScreen(
-                                search, current, catalogError, catalogRefresh,
-                                onRefresh = { scope.launch { refreshCatalog() } },
-                                onPerson = { selectedPerson = it },
-                            )
+                            else peopleState.SaveableStateProvider(account.id) {
+                                PeopleScreen(
+                                    peopleResults, current, catalogError, catalogRefresh,
+                                    onRefresh = { scope.launch { refreshCatalog() } },
+                                    onPerson = { selectedPerson = it },
+                                )
+                            }
                         }
                         MainTab.Meetings -> MeetingsScreen(
                             token = account.token,
@@ -313,7 +326,7 @@ internal fun MainExperience(
                         )
                         MainTab.Program -> ProgramScreen(
                             token = account.token,
-                            sessions = programSessions.orEmpty(),
+                            byDate = programDays.orEmpty(),
                             selectedDate = selectedProgramDate,
                             onDate = { selectedProgramDate = it.toString() },
                             onlySaved = onlySaved,
@@ -321,14 +334,14 @@ internal fun MainExperience(
                             saved = savedTalks,
                             savingFavorite = savingFavorite,
                             onToggleSaved = ::toggleFavorite,
-                            loading = programSessions == null && programError == null,
+                            loading = programDays == null && programError == null,
                             error = programError,
                             refresh = programRefresh,
                             onRefresh = { scope.launch { refreshProgram(force = true) } },
                         )
                         MainTab.Chats -> ChatsScreen(
                             repository = chats,
-                            participants = remember(catalog) { catalog?.people.orEmpty().mapNotNull(ChatPeer::fromPerson) },
+                            participants = catalog?.chatPeers.orEmpty(),
                             catalogLoading = catalogRefresh != RefreshState.Idle,
                             catalogError = catalogError,
                             syncError = chatSyncError,
@@ -424,7 +437,7 @@ private fun RefreshableList(
         if (error != null) item {
             ContentError(error)
         }
-        items(posts) { post -> PostCard(post) }
+        items(posts, contentType = { "post" }) { post -> PostCard(post) }
         if (!loading && error == null && posts.isEmpty()) item { EmptyState("Новостей пока нет", "Опубликованные записи из панели появятся здесь автоматически.", Icons.Default.DynamicFeed) }
         item { Text("Рекомендации для вас", Modifier.padding(start = 20.dp, top = 4.dp), fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Ink) }
         item { RecommendationCard(person = people[1], onClick = onPeople) }
@@ -449,19 +462,20 @@ private fun RefreshableList(
 }
 
 @Composable private fun PeopleScreen(
-    searchState: MutableState<String>,
+    results: MutableState<List<Person>>,
     catalog: ParticipantCatalog,
     error: String?,
     refresh: RefreshState,
     onRefresh: () -> Unit,
     onPerson: (Person) -> Unit,
 ) {
-    var search by searchState
+    var search by rememberSaveable { mutableStateOf("") }
     var selectedCategory by rememberSaveable { mutableStateOf("Все") }
     var selectedOrganization by rememberSaveable { mutableStateOf("Все") }
     var selectedTag by rememberSaveable { mutableStateOf("Все") }
-    val result by produceState(catalog.people, catalog, search, selectedCategory, selectedOrganization, selectedTag) {
-        value = catalog.search(search, selectedCategory, selectedOrganization, selectedTag)
+    var result by results
+    LaunchedEffect(catalog, search, selectedCategory, selectedOrganization, selectedTag) {
+        result = catalog.search(search, selectedCategory, selectedOrganization, selectedTag)
     }
     Column(Modifier.fillMaxSize()) {
         ScreenTitle("Участники", "Знакомьтесь и находите партнёров")
@@ -474,7 +488,9 @@ private fun RefreshableList(
         RefreshableList(refresh, onRefresh) {
             if (error != null) item { ContentError(error) }
             item { Text("${result.size} участника рядом с вашими интересами", Modifier.padding(horizontal = 20.dp, vertical = 2.dp), color = Muted, fontSize = 12.sp) }
-            items(result, key = { it.id }) { PersonCard(it, onClick = { onPerson(it) }) }
+            items(result, key = { it.id }, contentType = { "person" }) { person ->
+                PersonCard(person, onClick = { onPerson(person) })
+            }
             if (result.isEmpty()) item { EmptyState("Никого не нашли", "Попробуйте изменить запрос или фильтр.", Icons.Default.SearchOff) }
         }
     }
@@ -503,13 +519,34 @@ private fun RefreshableList(
     }
 }
 
-@Composable private fun PersonCard(person: Person, onClick: () -> Unit) {
-    Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp).clickable(onClick = onClick), shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
-        Column(Modifier.padding(15.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) { UserAvatar(person.avatarBytes, person.initials, 48, remoteId = person.id.takeIf { person.hasRemoteAvatar }); Spacer(Modifier.width(12.dp)); Column(Modifier.weight(1f)) { Text(person.name, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Ink); Text(person.title, color = Muted, fontSize = 12.sp); Text(person.org, color = Teal, fontSize = 12.sp, fontWeight = FontWeight.Medium) }; Icon(Icons.Default.ChevronRight, null, tint = Muted) }
-            Text(person.category, Modifier.padding(top = 7.dp), color = Teal, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-            if (person.about.isNotBlank()) Text(person.about, Modifier.padding(top = 8.dp), maxLines = 2, overflow = TextOverflow.Ellipsis, color = Color(0xFF596A73), fontSize = 12.sp, lineHeight = 17.sp)
-            if (person.tags.isNotEmpty()) Row(Modifier.padding(top = 11.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) { person.tags.take(3).forEach { Tag(it) } }
+@Composable
+private fun PersonCard(person: Person, onClick: () -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+            .background(Color.White, RoundedCornerShape(20.dp))
+            .clickable(onClick = onClick).padding(15.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            UserAvatar(person.avatarBytes, person.initials, 48, remoteId = person.id.takeIf { person.hasRemoteAvatar })
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(person.name, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Ink)
+                Text(person.title, color = Muted, fontSize = 12.sp)
+                Text(person.org, color = Teal, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            }
+            Icon(Icons.Default.ChevronRight, null, tint = Muted)
+        }
+        Text(person.category, Modifier.padding(top = 7.dp), color = Teal, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+        if (person.about.isNotBlank()) {
+            Text(
+                person.about, Modifier.padding(top = 8.dp), maxLines = 2,
+                overflow = TextOverflow.Ellipsis, color = Color(0xFF596A73), fontSize = 12.sp, lineHeight = 17.sp,
+            )
+        }
+        if (person.tags.isNotEmpty()) {
+            Row(Modifier.padding(top = 11.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (index in 0 until minOf(3, person.tags.size)) Tag(person.tags[index])
+            }
         }
     }
 }
@@ -549,7 +586,7 @@ private val programHeadingFormat = DateTimeFormatter.ofPattern("d MMMM yyyy · E
 
 @Composable private fun ProgramScreen(
     token: String,
-    sessions: List<ProgramSession>,
+    byDate: Map<LocalDate, List<ProgramSession>>,
     selectedDate: String?,
     onDate: (LocalDate) -> Unit,
     onlySaved: Boolean,
@@ -562,9 +599,8 @@ private val programHeadingFormat = DateTimeFormatter.ofPattern("d MMMM yyyy · E
     refresh: RefreshState,
     onRefresh: () -> Unit,
 ) {
-    val byDate = remember(sessions) { sessions.groupBy(ProgramSession::date).toSortedMap() }
     val activeDate = byDate.keys.firstOrNull { it.toString() == selectedDate } ?: byDate.keys.firstOrNull()
-    val showYear = byDate.keys.map(LocalDate::getYear).distinct().size > 1
+    val showYear = byDate.isNotEmpty() && byDate.keys.first().year != byDate.keys.last().year
     val list = remember(byDate, activeDate, onlySaved, saved) {
         val day = activeDate?.let(byDate::get).orEmpty()
         if (onlySaved) day.filter { it.id in saved } else day
@@ -602,7 +638,7 @@ private val programHeadingFormat = DateTimeFormatter.ofPattern("d MMMM yyyy · E
                 }
             }
             if (error != null) item { ContentError(error) }
-            items(list, key = { it.id }) { session ->
+            items(list, key = { it.id }, contentType = { "session" }) { session ->
                 ProgramSessionCard(session, session.id in saved, !savingFavorite) { onToggleSaved(session.id) }
             }
             if (!loading && error == null && list.isEmpty()) item {
@@ -626,8 +662,7 @@ private val programHeadingFormat = DateTimeFormatter.ofPattern("d MMMM yyyy · E
     ) {
         Row(Modifier.padding(14.dp), verticalAlignment = Alignment.Top) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                val timeAndRoom = listOf(session.timeRange, session.room).filter(String::isNotBlank).joinToString(" · ")
-                if (timeAndRoom.isNotBlank()) Text(timeAndRoom, fontWeight = FontWeight.SemiBold, color = Teal, fontSize = 13.sp)
+                if (session.timeAndRoom.isNotBlank()) Text(session.timeAndRoom, fontWeight = FontWeight.SemiBold, color = Teal, fontSize = 13.sp)
                 Text(session.title, fontWeight = FontWeight.Bold, color = Ink, fontSize = 15.sp)
                 if (session.description.isNotBlank()) {
                     Text(
@@ -742,5 +777,11 @@ private fun ProfileScreen(
 
 @Composable internal fun EmptyState(title: String, text: String, icon: androidx.compose.ui.graphics.vector.ImageVector, onAction: (() -> Unit)? = null) { Column(Modifier.fillMaxWidth().padding(horizontal = 30.dp).padding(top = 54.dp), horizontalAlignment = Alignment.CenterHorizontally) { Box(Modifier.size(66.dp).clip(CircleShape).background(Mint), Alignment.Center) { Icon(icon, null, tint = Teal, modifier = Modifier.size(30.dp)) }; Text(title, Modifier.padding(top = 15.dp), fontWeight = FontWeight.Bold, color = Ink, fontSize = 17.sp); Text(text, Modifier.padding(top = 6.dp), color = Muted, fontSize = 13.sp, lineHeight = 19.sp); if (onAction != null) Button(onClick = onAction, Modifier.padding(top = 16.dp), shape = RoundedCornerShape(12.dp)) { Text("Найти участников") } } }
 @Composable private fun Avatar(initials: String, color: Color, size: Int) { Box(Modifier.size(size.dp).clip(CircleShape).background(color), contentAlignment = Alignment.Center) { Text(initials, fontSize = (size / 3.3).sp, color = Ink, fontWeight = FontWeight.Bold) } }
-@Composable internal fun Tag(text: String) { Surface(color = Color(0xFFF0F4F3), shape = RoundedCornerShape(50)) { Text(text, color = Color(0xFF50656B), fontSize = 9.sp, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp), maxLines = 1) } }
+@Composable
+internal fun Tag(text: String) {
+    Text(
+        text, color = Color(0xFF50656B), fontSize = 9.sp, maxLines = 1,
+        modifier = Modifier.background(Color(0xFFF0F4F3), CircleShape).padding(horizontal = 9.dp, vertical = 5.dp),
+    )
+}
 @Composable internal fun FilterPill(label: String, selected: Boolean, onClick: () -> Unit) { Surface(onClick = onClick, shape = RoundedCornerShape(50), color = if (selected) Teal else Color.White, border = if (selected) null else BorderStroke(1.dp, Line)) { Text(label, modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp), color = if (selected) Color.White else Color(0xFF53636D), fontSize = 11.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal) } }

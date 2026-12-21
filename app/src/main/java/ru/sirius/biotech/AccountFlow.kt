@@ -103,7 +103,7 @@ data class AccountSession(
 )
 internal data class CodeResponse(val message: String, val debugCode: String?)
 internal class ApiException(val status: Int, message: String) : Exception(message)
-internal data class Program(val sessions: List<ProgramSession>, val favoriteIds: Set<String>)
+internal data class Program(val byDate: Map<LocalDate, List<ProgramSession>>, val favoriteIds: Set<String>)
 internal data class ProgramSession(
     val id: String,
     val date: LocalDate,
@@ -114,7 +114,10 @@ internal data class ProgramSession(
     val description: String,
     val speakers: String,
 ) {
-    val timeRange: String get() = listOf(startTime, endTime).filter(String::isNotBlank).joinToString("–")
+    val timeAndRoom: String = run {
+        val time = listOf(startTime, endTime).filter(String::isNotBlank).joinToString("–")
+        listOf(time, room).filter(String::isNotBlank).joinToString(" · ")
+    }
 }
 
 private object SessionStore {
@@ -381,7 +384,8 @@ internal object AccountApi {
         }.distinctBy(ProgramSession::id).sortedWith(
             compareBy<ProgramSession> { it.date }.thenBy { it.startTime.ifBlank { "99:99" } }.thenBy { it.title }
         )
-        Program(sessions, favoriteIds(response))
+        // groupBy preserves the chronological order of the sorted sessions.
+        Program(sessions.groupBy(ProgramSession::date), favoriteIds(response))
     }
     suspend fun saveProfile(account: AccountSession, fullName: String, organization: String, position: String, category: String, interests: List<String>, about: String, phone: String, avatarBytes: ByteArray?): AccountSession = withContext(Dispatchers.Default) {
         val body = JSONObject().put("fullName", fullName).put("organization", organization).put("positionStatus", position)
@@ -476,7 +480,7 @@ internal fun UserAvatar(bytes: ByteArray?, initials: String, size: Int, modifier
         Image(bitmap, contentDescription = "Фото профиля", contentScale = ContentScale.Crop,
             modifier = modifier.size(size.dp).clip(CircleShape))
     } else {
-        Box(modifier.size(size.dp).clip(CircleShape).background(Mint), contentAlignment = Alignment.Center) {
+        Box(modifier.size(size.dp).background(Mint, CircleShape), contentAlignment = Alignment.Center) {
             Text(initials.ifBlank { "У" }, fontSize = (size / 3.3).sp, color = Teal, fontWeight = FontWeight.Bold)
         }
     }

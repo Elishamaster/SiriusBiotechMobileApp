@@ -289,8 +289,9 @@ internal fun MeetingsScreen(
         }
     }
 
-    val rows = meetings.orEmpty().filter { it.section == section }.let {
-        if (section == MeetingSection.History) it.asReversed() else it
+    val rows = remember(meetings, section) {
+        val filtered = meetings.orEmpty().filter { it.section == section }
+        if (section == MeetingSection.History) filtered.asReversed() else filtered
     }
     Column(Modifier.fillMaxSize()) {
         ScreenTitle("Встречи", "Ваши деловые знакомства", trailing = {

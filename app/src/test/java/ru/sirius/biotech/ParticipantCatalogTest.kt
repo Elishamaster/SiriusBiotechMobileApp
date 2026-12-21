@@ -8,6 +8,18 @@ import kotlin.random.Random
 
 class ParticipantCatalogTest {
     @Test
+    fun chatRecipientsExcludeLocalSamplesAndKeepCatalogOrder() {
+        val local = Person("Пример", "", "Лаб", "Спикер", "П", Color.Gray, emptyList(), "")
+        val first = local.copy(name = "Яна", id = "b".repeat(32), hasRemoteAvatar = true)
+        val second = local.copy(name = "Анна", id = "a".repeat(32))
+        val catalog = ParticipantCatalog(listOf(first, local, second))
+        assertEquals(
+            listOf(ChatPeer(first.id, "Яна", "Лаб", true), ChatPeer(second.id, "Анна", "Лаб", false)),
+            catalog.chatPeers,
+        )
+    }
+
+    @Test
     fun combinesNormalizedWordsAndFilters() = runBlocking {
         val speaker = Person("Анна Фёдорова", "Директор", "Лаб", "Спикер", "АФ", Color.Gray,
             listOf("Биотех"), "Поиск партнёров")
