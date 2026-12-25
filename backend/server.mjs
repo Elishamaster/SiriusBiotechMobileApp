@@ -6,6 +6,8 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadVenueRouting, makeVenueRoute, VenueRouteError } from './venue-routing.mjs';
 import { createMeetingService } from './meetings.mjs';
+import { createRecommendations } from './recommendations.mjs';
+import { mailer } from './mail.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const dbPath = resolve(process.env.SIRIUS_DB_PATH || `${root}/data/sirius-dev.sqlite`);
@@ -148,6 +150,37 @@ function normalizePhone(value) {
 class HttpError extends Error { constructor(status, code, message) { super(message); this.status = status; this.code = code; } }
 const fail = (status, code, message) => { throw new HttpError(status, code, message); };
 const meetings = createMeetingService(db, fail);
+let catalogRevision = randomUUID();
+const catalogWaiters = new Set();
+function catalogChanged() {
+  catalogRevision = randomUUID();
+  for (const finish of catalogWaiters) finish();
+}
+function waitForCatalog(res) {
+  return new Promise(resolve => {
+    const timer = setTimeout(finish, 15_000);
+    function finish() {
+      clearTimeout(timer);
+      catalogWaiters.delete(finish);
+      res.off('close', finish);
+      resolve();
+    }
+    res.once('close', finish);
+    catalogWaiters.add(finish);
+  });
+}
+const recommendations = createRecommendations(db, catalogChanged);
+// Local imports can commit through another SQLite connection without touching the API.
+const versionQuery = db.prepare('PRAGMA data_version');
+let dataVersion = versionQuery.get().data_version;
+setInterval(() => {
+  if (!catalogWaiters.size) return;
+  const version = versionQuery.get().data_version;
+  if (version !== dataVersion) {
+    dataVersion = version;
+    catalogChanged();
+  }
+}, 1000).unref();
 function send(res, status, payload) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(payload));
@@ -184,7 +217,7 @@ async function readJson(req, maxBytes = 64 * 1024) {
 }
 function normalizeEmail(value) { return String(value || '').trim().toLowerCase(); }
 function validateEmail(email) {
-  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, 'INVALID_EMAIL', 'Введите корректный адрес электронной почты.');
+  if (email.length > 254 || /[,;<>":()\\\x00-\x1f]/.test(email) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, 'INVALID_EMAIL', 'Введите корректный адрес электронной почты.');
 }
 function allowedEmail(email) {
   const file = process.env.ALLOWED_EMAILS_FILE;
@@ -202,33 +235,53 @@ function allowedEmail(email) {
 function requireAdmission(email) {
   if (!allowedEmail(email)) fail(403, 'EMAIL_NOT_ALLOWED', 'Адреса нет в списке регистрации. Обратитесь к организатору.');
 }
-async function deliverCode(email, purpose, code) {
-  const mailerUrl = process.env.MAILER_URL;
-  if (mailerUrl) {
-    const response = await fetch(mailerUrl, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', ...(process.env.MAILER_TOKEN ? { Authorization: `Bearer ${process.env.MAILER_TOKEN}` } : {}) },
-      body: JSON.stringify({ to: email, template: purpose === 'verify' ? 'email-verification' : 'password-reset', code, expiresInMinutes: 10 })
-    });
-    if (!response.ok) fail(502, 'MAIL_DELIVERY_FAILED', 'Не удалось отправить письмо. Попробуйте позже.');
-  } else if (process.env.NODE_ENV === 'production') {
-    fail(503, 'MAILER_NOT_CONFIGURED', 'Отправка почты не настроена.');
-  } else {
-    console.log(`[DEV EMAIL] ${purpose} code for ${email}: ${code}`);
-  }
-}
-async function createChallenge(email, purpose, payload = {}) {
+const sending = new Set();
+const mailHistory = new Map();
+async function createChallenge(email, purpose, registration) {
   const previous = db.prepare('SELECT sent_at FROM email_challenges WHERE email=? AND purpose=?').get(email, purpose);
   const now = Date.now();
-  if (previous && now - previous.sent_at < 60_000) fail(429, 'RESEND_TOO_SOON', 'Повторная отправка кода будет доступна через минуту.');
+  const key = purpose + ':' + email;
+  if (sending.has(key) || (previous && now - previous.sent_at < 60_000)) {
+    fail(429, 'RESEND_TOO_SOON', 'Повторная отправка кода будет доступна через минуту.');
+  }
+  const history = (mailHistory.get(email) || []).filter(time => now - time < 3600000);
+  if (history.length >= 5 || sending.size >= 8) fail(429, 'MAIL_RATE_LIMITED', 'Слишком много запросов. Попробуйте позже.');
+  if (!mailer.configured) fail(503, 'MAILER_NOT_CONFIGURED', 'Отправка почты не настроена.');
   const code = String(randomInt(100000, 1_000_000));
-  db.prepare(`INSERT INTO email_challenges(email,purpose,code_hash,expires_at,attempts,sent_at,payload_json)
-    VALUES(?,?,?,?,0,?,?) ON CONFLICT(email,purpose) DO UPDATE SET code_hash=excluded.code_hash,
-    expires_at=excluded.expires_at,attempts=0,sent_at=excluded.sent_at,payload_json=excluded.payload_json`)
-    .run(email, purpose, challengeDigest(code), now + 10 * 60_000, now, JSON.stringify(payload));
-  await deliverCode(email, purpose, code);
-  return process.env.NODE_ENV !== 'production' && process.env.EXPOSE_DEV_CODES !== 'false' ? code : undefined;
+  sending.add(key);
+  mailHistory.set(email, [...history, now]);
+  try {
+    await mailer.send(email, purpose, code);
+  } catch {
+    fail(503, 'MAIL_DELIVERY_FAILED', 'Не удалось отправить письмо. Попробуйте позже.');
+  } finally {
+    sending.delete(key);
+  }
+  // Only replace the old code and pending password after SMTP accepts the message.
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (registration) {
+      db.prepare(`INSERT INTO pending_registrations(email,password_salt,password_hash,created_at) VALUES(?,?,?,?)
+        ON CONFLICT(email) DO UPDATE SET password_salt=excluded.password_salt,password_hash=excluded.password_hash,created_at=excluded.created_at`)
+        .run(email, registration.salt, registration.hash, nowIso());
+    }
+    const sent = Date.now();
+    db.prepare(`INSERT INTO email_challenges(email,purpose,code_hash,expires_at,attempts,sent_at)
+      VALUES(?,?,?,?,0,?) ON CONFLICT(email,purpose) DO UPDATE SET code_hash=excluded.code_hash,
+      expires_at=excluded.expires_at,attempts=0,sent_at=excluded.sent_at`)
+      .run(email, purpose, challengeDigest(code), sent + 10 * 60_000, sent);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 }
+setInterval(() => {
+  for (const [email, times] of mailHistory) if (Date.now() - times.at(-1) >= 3600000) mailHistory.delete(email);
+}, 3600000).unref();
+
 function verifyChallenge(email, purpose, code) {
+  if (sending.has(purpose + ':' + email)) fail(409, 'SENDING_CODE', 'Дождитесь отправки нового кода.');
   const row = db.prepare('SELECT * FROM email_challenges WHERE email=? AND purpose=?').get(email, purpose);
   if (!row || row.expires_at < Date.now()) fail(400, 'CODE_EXPIRED', 'Код истёк или не найден. Запросите новый код.');
   if (row.attempts >= 5) fail(429, 'TOO_MANY_CODE_ATTEMPTS', 'Слишком много попыток. Запросите новый код.');
@@ -631,7 +684,13 @@ const server = createServer(async (req, res) => {
       res.writeHead(204);
       return res.end();
     }
-    if (req.method === 'GET' && path === '/health') return send(res, 200, { ok: true, service: 'sirius-api', database: 'sqlite', time: nowIso() });
+    if (req.method === 'GET' && path === '/health') return send(res, 200, {
+      ok: true, service: 'sirius-api', database: 'sqlite', time: nowIso(),
+      model: recommendations.status(), smtpConfigured: mailer.configured,
+    });
+    if (req.method === 'GET' && path === '/api/v1/recommendations') {
+      return send(res, 200, recommendations.forUser(getAuth(req).id));
+    }
 
     if (req.method === 'POST' && path === '/api/v1/auth/register') {
       const body = await readJson(req); const email = normalizeEmail(body.email); const password = String(body.password || '');
@@ -639,17 +698,15 @@ const server = createServer(async (req, res) => {
       if (password.length < 12 || password.length > 128) fail(400, 'WEAK_PASSWORD', 'Пароль должен содержать от 12 до 128 символов.');
       requireAdmission(email);
       if (db.prepare("SELECT 1 FROM users WHERE email=? AND account_status='active'").get(email)) fail(409, 'ACCOUNT_EXISTS', 'Аккаунт с таким адресом уже существует. Войдите или восстановите пароль.');
-      const { salt, hash } = hashPassword(password);
-      db.prepare('INSERT INTO pending_registrations(email,password_salt,password_hash,created_at) VALUES(?,?,?,?) ON CONFLICT(email) DO UPDATE SET password_salt=excluded.password_salt,password_hash=excluded.password_hash,created_at=excluded.created_at').run(email, salt, hash, nowIso());
-      const debugCode = await createChallenge(email, 'verify');
-      return send(res, 200, { message: 'Код подтверждения отправлен на почту.', ...(debugCode ? { debugCode } : {}) });
+      await createChallenge(email, 'verify', hashPassword(password));
+      return send(res, 200, { message: 'Код подтверждения отправлен на почту.' });
     }
     if (req.method === 'POST' && path === '/api/v1/auth/resend-code') {
       const body = await readJson(req); const email = normalizeEmail(body.email); validateEmail(email);
       requireAdmission(email);
       if (!db.prepare('SELECT 1 FROM pending_registrations WHERE email=?').get(email)) fail(404, 'PENDING_REGISTRATION_NOT_FOUND', 'Начните регистрацию заново.');
-      const debugCode = await createChallenge(email, 'verify');
-      return send(res, 200, { message: 'Новый код отправлен.', ...(debugCode ? { debugCode } : {}) });
+      await createChallenge(email, 'verify');
+      return send(res, 200, { message: 'Новый код отправлен.' });
     }
     if (req.method === 'POST' && path === '/api/v1/auth/verify-email') {
       const body = await readJson(req); const email = normalizeEmail(body.email); validateEmail(email);
@@ -676,9 +733,8 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && path === '/api/v1/auth/reset/request') {
       const body = await readJson(req); const email = normalizeEmail(body.email); validateEmail(email);
       const user = db.prepare("SELECT 1 FROM users WHERE email=? AND account_status='active'").get(email);
-      let debugCode;
-      if (user && allowedEmail(email)) debugCode = await createChallenge(email, 'reset');
-      return send(res, 200, { message: 'Если адрес зарегистрирован, код восстановления отправлен.', ...(debugCode ? { debugCode } : {}) });
+      if (user && allowedEmail(email)) await createChallenge(email, 'reset');
+      return send(res, 200, { message: 'Если адрес зарегистрирован, код восстановления отправлен.' });
     }
     if (req.method === 'POST' && path === '/api/v1/auth/reset/confirm') {
       const body = await readJson(req); const email = normalizeEmail(body.email); validateEmail(email);
@@ -696,16 +752,28 @@ const server = createServer(async (req, res) => {
 
     if (req.method === 'GET' && path === '/api/v1/participants') {
       const auth = getAuth(req);
-      const compact = url.searchParams.get('avatars') === 'lazy';
+      const live = url.searchParams.get('live') === '1';
+      const since = url.searchParams.get('since');
+      if (live && since === catalogRevision) {
+        await waitForCatalog(res);
+        if (res.destroyed) return;
+        getAuth(req);
+        if (since === catalogRevision) return send(res, 200, { unchanged: true, revision: catalogRevision });
+      }
+      const compact = live || url.searchParams.get('avatars') === 'lazy';
       const avatarColumns = compact ? 'p.avatar_data IS NOT NULL AS has_avatar' : 'p.avatar_data,p.avatar_mime_type';
-      const rows = db.prepare(`SELECT u.id,p.full_name,p.organization,p.position_status,p.category,p.interests_json,p.about,${avatarColumns}
+      const rows = db.prepare(`SELECT u.id,p.full_name,p.organization,p.position_status,p.category,p.interests_json,p.about,p.updated_at,${avatarColumns}
         FROM users u JOIN profiles p ON p.user_id=u.id
         WHERE u.account_status='active' AND p.completed=1 AND u.id<>?
         ORDER BY p.full_name COLLATE NOCASE`).all(auth.id);
-      return send(res, 200, { participants: rows.map(person => ({
+      const snapshot = live ? {
+        revision: catalogRevision, total: rows.length + 1, ...recommendations.forUser(auth.id),
+      } : {};
+      return send(res, 200, { ...snapshot, participants: rows.map(person => ({
         id: person.id, fullName: person.full_name, organization: person.organization,
         positionStatus: person.position_status, category: person.category,
         interests: JSON.parse(person.interests_json), about: person.about,
+        ...(live ? { updatedAt: person.updated_at } : {}),
         ...(compact ? { hasAvatar: Boolean(person.has_avatar) } : {
           avatarBase64: person.avatar_data ? Buffer.from(person.avatar_data).toString('base64') : null,
           avatarMimeType: person.avatar_mime_type || null
@@ -883,6 +951,7 @@ const server = createServer(async (req, res) => {
       if (req.method === 'POST') {
         const body = await readJson(req, 2048);
         const result = meetings.create(getAuth(req).id, body);
+        if (result.created) catalogChanged();
         return send(res, result.created ? 201 : 200, { meeting: result.meeting });
       }
     }
@@ -892,7 +961,9 @@ const server = createServer(async (req, res) => {
       const { id } = getAuth(req);
       const meetingId = Number(meetingAction[1]);
       if (!Number.isSafeInteger(meetingId)) fail(404, 'MEETING_NOT_FOUND', 'Встреча не найдена.');
-      return send(res, 200, { meeting: meetings.change(id, meetingId, meetingAction[2]) });
+      const meeting = meetings.change(id, meetingId, meetingAction[2]);
+      catalogChanged();
+      return send(res, 200, { meeting });
     }
 
     if (req.method === 'GET' && ['/api/v1/news', '/api/v1/program'].includes(path)) {
@@ -960,6 +1031,8 @@ const server = createServer(async (req, res) => {
           avatar_data=excluded.avatar_data,avatar_mime_type=excluded.avatar_mime_type,completed=1,updated_at=excluded.updated_at`)
           .run(auth.id, profile.fullName, profile.organization, profile.positionStatus, profile.category, JSON.stringify(profile.interests), profile.about, profile.phone, profile.phoneNormalized, avatarData, avatarMimeType, now);
         db.prepare('UPDATE users SET updated_at=? WHERE id=?').run(now, auth.id);
+        recommendations.refresh();
+        catalogChanged();
         return send(res, 200, { user: bundle(db.prepare('SELECT * FROM users WHERE id=?').get(auth.id)) });
       }
       if (req.method === 'POST' && path === '/api/v1/users/me/delete') {
@@ -979,6 +1052,8 @@ const server = createServer(async (req, res) => {
           db.exec('ROLLBACK');
           throw error;
         }
+        recommendations.refresh();
+        catalogChanged();
         return send(res, 200, { message: 'Учётная запись и профиль удалены.' });
       }
     }
@@ -1000,5 +1075,11 @@ server.listen(port, host, () => {
   console.log(`Sirius API listening on ${host}:${boundPort}; open http://localhost:${boundPort}/health in a browser; Android emulator API: http://10.0.2.2:${boundPort}/api/v1/; SQLite: ${dbPath}`);
 });
 if (localContentToken) startLocalContentServer();
-process.on('SIGINT', () => { server.close(); db.close(); process.exit(0); });
-process.on('SIGTERM', () => { server.close(); db.close(); process.exit(0); });
+function shutdown() {
+  server.close();
+  recommendations.close();
+  db.close();
+  process.exit(0);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

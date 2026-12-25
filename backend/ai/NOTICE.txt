@@ -1,0 +1,15 @@
+SiriusAI — локальная классификация тем.
+
+Исходная модель DeepPavlov/rubert-base-cased
+https://huggingface.co/DeepPavlov/rubert-base-cased
+Yu. Kuratov, M. Arkhipov (2019), Adaptation of Deep Bidirectional
+Multilingual Transformers for Russian Language, https://arxiv.org/abs/1905.07213
+
+Лицензия исходной модели — Apache License 2.0.
+https://docs.deeppavlov.ai/en/1.5.0/features/pretrained_vectors.html
+Текст лицензии включён в LICENSE-APACHE-2.0.txt.
+
+Модель модифицирована в проекте SiriusAI. Исходные выходные слои заменены
+классификатором на 288 тегов. Выполнено дообучение, подобраны пороги.
+Классификатор и изменённые параметры находятся в model/best.safetensors.
+Токенизатор и конфигурация энкодера пересохранены в формате Transformers.

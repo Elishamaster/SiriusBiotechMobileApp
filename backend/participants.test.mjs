@@ -7,15 +7,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 
-async function startBackend(t, allowedEmail) {
+async function startBackend(t, allowedEmail, options = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'sirius-catalog-'));
   const path = join(dir, 'test.sqlite');
   const allowlist = join(dir, 'emails.txt');
   if (allowedEmail) writeFileSync(allowlist, allowedEmail);
-  const server = spawn(process.execPath, ['server.mjs'], {
+  const server = spawn(process.execPath, ['--import', './fixtures/mailbox.mjs', 'server.mjs'], {
     cwd: import.meta.dirname, windowsHide: true,
-    env: { HOST: '127.0.0.1', PORT: '0', SIRIUS_DB_PATH: path,
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    env: { HOST: '127.0.0.1', PORT: '0', NODE_ENV: 'test', SIRIUS_DB_PATH: path,
+      ...options,
       ...(allowedEmail ? { ALLOWED_EMAILS_FILE: allowlist } : {}) },
   });
   t.after(async () => {
@@ -28,16 +31,20 @@ async function startBackend(t, allowedEmail) {
   });
   const [line] = await once(server.stdout, 'data');
   const base = line.toString().match(/http:\/\/localhost:(\d+)/)[1];
-  return { url: `http://127.0.0.1:${base}/api/v1`, path, allowlist };
+  const mailbox = [];
+  server.on('message', message => mailbox.push(message));
+  return { url: `http://127.0.0.1:${base}/api/v1`, path, allowlist, mailbox };
 }
 
 test('revoking admission invalidates all sessions and prevents new ones', { timeout: 15000 }, async t => {
   const email = 'revocation@example.test';
-  const { url, allowlist } = await startBackend(t, email);
+  const { url, allowlist, mailbox } = await startBackend(t, email);
   const post = (route, body) => fetch(url + '/auth/' + route, { method: 'POST', body: JSON.stringify(body) });
   const credentials = { email, password: 'test-password-123' };
-  const { debugCode } = await (await post('register', credentials)).json();
-  const first = await (await post('verify-email', { email, code: debugCode })).json();
+  const response = await (await post('register', credentials)).json();
+  assert.ok(!('debugCode' in response));
+  assert.equal(mailbox[0].purpose, 'verify');
+  const first = await (await post('verify-email', { email, code: mailbox[0].code })).json();
   const second = await (await post('login', credentials)).json();
   const get = (session, path) => fetch(url + path, { headers: { Authorization: 'Bearer ' + session.token } });
   assert.equal((await get(first, '/users/me')).status, 200);
@@ -50,6 +57,130 @@ test('revoking admission invalidates all sessions and prevents new ones', { time
   writeFileSync(allowlist, email);
   assert.equal((await get(second, '/users/me')).status, 401);
   assert.equal((await post('login', credentials)).status, 200);
+});
+
+test('SMTP failure preserves the prior code and password, reset is single-use', async t => {
+  const email = 'delivery@example.test';
+  const { url, mailbox, path } = await startBackend(t, email, { FAIL_DELIVERY: '2' });
+  const post = (route, body) => fetch(url + '/auth/' + route, { method: 'POST', body: JSON.stringify({ email, ...body }) });
+  const password = 'initial-test-password';
+  assert.equal((await post('register', { password })).status, 200);
+  assert.match(mailbox[0].code, /^\d{6}$/);
+  assert.equal((await post('resend-code')).status, 429);
+  const db = new DatabaseSync(path);
+  db.exec('UPDATE email_challenges SET sent_at=sent_at-61000');
+  db.close();
+  assert.equal((await post('register', { password: 'replacement-password' })).status, 503);
+  assert.equal((await post('verify-email', { code: mailbox[0].code })).status, 201);
+  assert.equal((await post('login', { password })).status, 200);
+  const reset = await post('reset/request');
+  assert.equal(reset.status, 200);
+  assert.ok(!('debugCode' in await reset.json()));
+  assert.equal(mailbox[1].purpose, 'reset');
+  const body = { newPassword: 'new-test-password', code: mailbox[1].code };
+  assert.equal((await post('reset/confirm', body)).status, 200);
+  assert.equal((await post('reset/confirm', body)).status, 400);
+  assert.equal((await post('login', { password: body.newPassword })).status, 200);
+});
+
+for (const ai of [false, true]) {
+  test('recommendations filter inactive profiles and upcoming meetings, AI=' + ai, {
+    skip: ai && process.env.TEST_SIRIUS_AI !== 'true', timeout: 120000,
+  }, async t => {
+    const { url, path } = await startBackend(t, null, {
+      SIRIUS_AI: String(ai), SIRIUS_PYTHON: process.env.SIRIUS_PYTHON,
+      SIRIUS_AI_MODEL_DIR: process.env.SIRIUS_AI_MODEL_DIR, SystemRoot: process.env.SystemRoot, PATH: process.env.PATH,
+      USERPROFILE: process.env.USERPROFILE, TEMP: process.env.TEMP, HOME: process.env.HOME,
+    });
+    const db = new DatabaseSync(path);
+    const [me, peer, related, hidden, inactive] = ['a','b','c','d','e'].map(c => c.repeat(32));
+    for (const id of [me, peer, related, hidden, inactive]) {
+      db.prepare("INSERT INTO users VALUES(?,?,'','','',?,'','')").run(id, id+'@example.test', id === inactive ? 'deleted' : 'active');
+      db.prepare("INSERT INTO profiles(user_id,completed,interests_json,updated_at) VALUES(?,?,?,'')")
+        .run(id, id === hidden ? 0 : 1, JSON.stringify([id === related ? 'нейронауки' : 'нейробиология']));
+    }
+    db.prepare("INSERT INTO sessions VALUES(?,?,?,'')").run(createHash('sha256').update('token').digest('hex'), me, Date.now()+150000);
+    db.close();
+    const endpoint = url + '/recommendations';
+    assert.equal((await fetch(endpoint)).status, 401);
+    const get = async () => (await fetch(endpoint, { headers: { Authorization: 'Bearer token' } })).json();
+    let result = await get();
+    while (['loading','indexing'].includes(result.model)) {
+      await delay(300);
+      result = await get();
+    }
+    assert.equal(result.model, ai ? 'ready' : 'disabled');
+    assert.deepEqual(result.recommendations.map(r => r.candidateId), ai ? [peer, related] : [peer]);
+    assert.equal(result.recommendations[0].reasonCode, 'common_interest');
+    if (ai) assert.equal(result.recommendations[1].reasonCode, 'related_topic');
+    const edit = new DatabaseSync(path);
+    edit.prepare("INSERT INTO meetings VALUES(1,?,?,'test','2099-05-17T06:00:00.000Z','04','','confirmed')").run(peer, me);
+    edit.prepare('UPDATE profiles SET interests_json=? WHERE user_id=?').run('["физика"]', related);
+    edit.close();
+    assert.deepEqual((await get()).recommendations, []);
+  });
+}
+
+test('live directory reports additions, changed details, ranking and removal without a reload', { timeout: 30000 }, async t => {
+  const { url, mailbox } = await startBackend(t);
+  async function user(email) {
+    const post = (path, fields) => fetch(url + '/auth/' + path, {
+      method: 'POST', body: JSON.stringify({ email, ...fields }),
+    });
+    assert.equal((await post('register', { password: 'directory-test-password' })).status, 200);
+    const session = await (await post('verify-email', { code: mailbox.at(-1).code })).json();
+    return { Authorization: 'Bearer ' + session.token };
+  }
+  const update = async (headers, fullName, interest) => {
+    const response = await fetch(url + '/users/me/profile', {
+      method: 'PUT', headers, body: JSON.stringify({
+        fullName, organization: 'Демо', positionStatus: 'Стажёр', category: 'Студент',
+        about: 'Интересы — ' + interest, interests: [interest], phone: '',
+      }),
+    });
+    assert.equal(response.status, 200);
+  };
+  const me = await user('me@example.test');
+  const peer = await user('peer@example.test');
+  const endpoint = url + '/participants?live=1';
+  assert.equal((await fetch(endpoint, { headers: peer })).status, 403);
+  await update(me, 'Лиза Лапина', 'Шахматы');
+  const read = async revision => {
+    const response = await fetch(endpoint + (revision ? '&since=' + revision : ''),
+      { headers: me, signal: AbortSignal.timeout(5000) });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  let current = await read();
+  assert.equal(current.total, 1);
+  assert.deepEqual(current.participants, []);
+  const change = async action => {
+    const pending = read(current.revision);
+    await delay(100);
+    await action();
+    const next = await pending;
+    assert.notEqual(current.revision, next.revision);
+    current = next;
+  };
+  await change(() => update(peer, 'Анна Речная', 'Шахматы'));
+  assert.equal(current.total, 2);
+  assert.equal(current.participants.length, 1);
+  assert.equal(current.recommendations[0].candidateId, current.participants[0].id);
+  assert.ok(!('email' in current.participants[0]) && !('phone' in current.participants[0]));
+  const updated = current.participants[0].updatedAt;
+  await change(() => update(peer, 'Майя Речная', 'Музыка'));
+  assert.equal(current.total, 2);
+  assert.notEqual(current.participants[0].updatedAt, updated);
+  assert.equal(current.participants[0].fullName, 'Майя Речная');
+  assert.equal(current.participants[0].about, 'Интересы — Музыка');
+  assert.deepEqual(current.recommendations, []);
+  await change(() => update(me, 'Лиза Лапина', ''));
+  assert.equal(current.recommendations[0].reasonCode, 'same_category');
+  assert.equal(current.recommendations[0].score, 0);
+  await change(() => fetch(url + '/users/me/delete', { method: 'POST', headers: peer }));
+  assert.equal(current.total, 1);
+  assert.deepEqual(current.participants, []);
+  assert.deepEqual(current.recommendations, []);
 });
 
 test('lazy avatars preserve catalog visibility, authentication and the legacy response', { timeout: 15000 }, async t => {

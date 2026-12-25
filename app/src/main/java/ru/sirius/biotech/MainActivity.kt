@@ -8,6 +8,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
@@ -66,15 +67,10 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-data class Person(val name: String, val title: String, val org: String, val category: String, val initials: String, val color: Color, val tags: List<String>, val about: String, val avatarBytes: ByteArray? = null, val id: String = name, val hasRemoteAvatar: Boolean = false)
+data class Person(val name: String, val title: String, val org: String, val category: String, val initials: String, val color: Color, val tags: List<String>, val about: String, val avatarBytes: ByteArray? = null, val id: String = name, val hasRemoteAvatar: Boolean = false, val avatarVersion: String = "") {
+    val avatarKey get() = if (hasRemoteAvatar) "$id?$avatarVersion" else null
+}
 data class Post(val author: String, val initials: String, val org: String, val time: String, val title: String, val body: String, val tags: List<String>, val color: Color)
-
-private val people = listOf(
-    Person("Анна Белова", "Директор по развитию", "БиоФарм Лаб", "Партнёр", "АБ", Color(0xFFDDEEE8), listOf("Инвестиции", "Онкология", "Партнёрство"), "Развиваю портфель инновационных проектов в фармацевтике. Ищу перспективные команды и научные разработки для сотрудничества."),
-    Person("Михаил Соколов", "Основатель", "NeuroStart", "Спикер", "МС", Color(0xFFE8E4F5), listOf("Нейротехнологии", "Стартапы", "Инвестиции"), "Создаю решения на стыке биотехнологий и машинного обучения. Открыт к диалогу с инвесторами и исследовательскими группами."),
-    Person("Екатерина Орлова", "Научный сотрудник", "Университет «Сириус»", "Сотрудник научно-образовательной организации", "ЕО", Color(0xFFF7E8D5), listOf("Генная терапия", "Исследования"), "Изучаю новые подходы к разработке таргетной терапии. Буду рада обмену опытом и научным контактам."),
-    Person("Дмитрий Волков", "Венчурный партнёр", "Вектор Капитал", "Партнёр", "ДВ", Color(0xFFDCE9F5), listOf("Венчурные инвестиции", "Биотех"), "Инвестирую в ранние биотехнологические компании. Интересуют сильные научные команды и масштабируемые решения.")
-)
 
 private enum class RefreshState { Idle, Background, Manual }
 
@@ -98,7 +94,7 @@ internal fun MainExperience(
     val peopleState = rememberSaveableStateHolder()
     var catalog by remember(account.token) { mutableStateOf<ParticipantCatalog?>(null) }
     // Keep the filtered rows in memory so the restored scroll offset applies to the right list.
-    val peopleResults = remember(catalog) { mutableStateOf(catalog?.people.orEmpty()) }
+    val peopleResults = remember(account.token) { mutableStateOf(emptyList<Person>()) }
     var catalogError by remember(account.token) { mutableStateOf<String?>(null) }
     var catalogRefresh by remember(account.token) { mutableStateOf(RefreshState.Idle) }
     var selectedProgramDate by rememberSaveable(account.id) { mutableStateOf<String?>(null) }
@@ -209,24 +205,45 @@ internal fun MainExperience(
         }
     }
 
-    suspend fun refreshCatalog() {
-        if (catalogRefresh != RefreshState.Idle) return
-        catalogRefresh = if (catalog == null) RefreshState.Background else RefreshState.Manual
-        try {
-            val participants = AccountApi.participants(account.token)
-            catalog = withContext(Dispatchers.Default) { ParticipantCatalog(participants) }
-            catalogError = null
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Exception) {
-            if ((error as? ApiException)?.status == 401) return onLogout()
-            if (catalog == null) catalog = ParticipantCatalog(people)
-            catalogError = "Не удалось обновить список участников. Потяните вниз, чтобы повторить."
-        } finally {
-            catalogRefresh = RefreshState.Idle
+    var catalogRequest by remember(account.token) { mutableIntStateOf(0) }
+    val catalogVisible = !notificationsOpen && !profileOpen && chatWith == null &&
+        (pager.settledPage == MainTab.People.ordinal || pager.settledPage == MainTab.Chats.ordinal)
+    LaunchedEffect(account.token, lifecycle, catalogVisible, catalogRequest) {
+        if (!catalogVisible) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            var since: String? = null
+            while (isActive) {
+                try {
+                    val next = AccountApi.participants(account.token, since)
+                    if (next != null) {
+                        catalog = next
+                        selectedPerson = selectedPerson?.let { next.person(it.id) }
+                        since = next.revision.takeIf(String::isNotEmpty)
+                    }
+                    catalogRefresh = RefreshState.Idle
+                    catalogError = null
+                    // Older API versions return a snapshot without a long-poll cursor.
+                    if (since == null) delay(5_000)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    catalogRefresh = RefreshState.Idle
+                    if ((error as? ApiException)?.status == 401) {
+                        onLogout()
+                        return@repeatOnLifecycle
+                    }
+                    catalogError = if (catalog == null) "Не удалось загрузить список. Повторим автоматически."
+                        else "Данные могут быть устаревшими. Восстанавливаем связь…"
+                    since = null
+                    delay(3_000)
+                }
+            }
         }
     }
-    LaunchedEffect(account.token) { refreshCatalog() }
+    fun refreshCatalog() {
+        catalogRefresh = RefreshState.Manual
+        catalogRequest++
+    }
     val chatsVisible = !profileOpen && (chatWith != null ||
         (selectedPerson == null && !notificationsOpen && pager.settledPage == MainTab.Chats.ordinal))
     val expireSession by rememberUpdatedState(onLogout)
@@ -307,11 +324,13 @@ internal fun MainExperience(
                         )
                         MainTab.People -> {
                             val current = catalog
-                            if (current == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-                            else peopleState.SaveableStateProvider(account.id) {
+                            if (current == null) {
+                                LinearProgressIndicator(Modifier.fillMaxWidth())
+                                catalogError?.let { ContentError(it) }
+                            } else peopleState.SaveableStateProvider(account.id) {
                                 PeopleScreen(
                                     peopleResults, current, catalogError, catalogRefresh,
-                                    onRefresh = { scope.launch { refreshCatalog() } },
+                                    onRefresh = ::refreshCatalog,
                                     onPerson = { selectedPerson = it },
                                 )
                             }
@@ -342,10 +361,10 @@ internal fun MainExperience(
                         MainTab.Chats -> ChatsScreen(
                             repository = chats,
                             participants = catalog?.chatPeers.orEmpty(),
-                            catalogLoading = catalogRefresh != RefreshState.Idle,
+                            catalogLoading = catalog == null || catalogRefresh != RefreshState.Idle,
                             catalogError = catalogError,
                             syncError = chatSyncError,
-                            onRefreshParticipants = { scope.launch { refreshCatalog() } },
+                            onRefreshParticipants = ::refreshCatalog,
                             onOpen = { chatWith = it },
                         )
                     }
@@ -476,11 +495,23 @@ private fun RefreshableList(
     var selectedOrganization by rememberSaveable { mutableStateOf("Все") }
     var selectedTag by rememberSaveable { mutableStateOf("Все") }
     var result by results
+    val unfiltered = search.isBlank() && selectedCategory == "Все" && selectedOrganization == "Все" && selectedTag == "Все"
+    val visible = if (unfiltered) catalog.people else result
+    val picks = remember(catalog, visible, unfiltered) {
+        if (unfiltered) catalog.recommended else catalog.recommended.filter { it in visible }
+    }
     LaunchedEffect(catalog, search, selectedCategory, selectedOrganization, selectedTag) {
+        if (selectedCategory !in catalog.categories) selectedCategory = "Все"
+        if (selectedOrganization !in catalog.organizations) selectedOrganization = "Все"
+        if (selectedTag !in catalog.tags) selectedTag = "Все"
         result = catalog.search(search, selectedCategory, selectedOrganization, selectedTag)
     }
     Column(Modifier.fillMaxSize()) {
-        ScreenTitle("Участники", "Знакомьтесь и находите партнёров")
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Text("Люди", Modifier.weight(1f), fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Ink)
+            Text("Всего ${catalog.total}, включая вас", fontSize = 12.sp, color = Muted)
+        }
         OutlinedTextField(value = search, onValueChange = { search = it }, placeholder = { Text("ФИО, организация, должность, интересы…", fontSize = 13.sp) }, leadingIcon = { Icon(Icons.Default.Search, null, tint = Muted) }, trailingIcon = { if (search.isNotEmpty()) IconButton(onClick = { search = "" }) { Icon(Icons.Default.Close, null) } }, singleLine = true, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), colors = OutlinedTextFieldDefaults.colors(unfocusedBorderColor = Line, focusedBorderColor = Teal, unfocusedContainerColor = Color.White, focusedContainerColor = Color.White))
         Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 13.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             CatalogFilter("Категория", selectedCategory, catalog.categories) { selectedCategory = it }
@@ -489,11 +520,68 @@ private fun RefreshableList(
         }
         RefreshableList(refresh, onRefresh) {
             if (error != null) item { ContentError(error) }
-            item { Text("${result.size} участника рядом с вашими интересами", Modifier.padding(horizontal = 20.dp, vertical = 2.dp), color = Muted, fontSize = 12.sp) }
-            items(result, key = { it.id }, contentType = { "person" }) { person ->
+            item(key = "suggestions") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    PeopleHeading("Рекомендации", picks.size)
+                    if (picks.isEmpty()) {
+                        val message = when {
+                            !unfiltered -> "Среди рекомендаций нет совпадений с поиском."
+                            catalog.model in setOf("loading", "indexing") -> "Подбираем участников по вашим интересам…"
+                            else -> "Совпадений пока нет. Добавьте интересы или расскажите о себе в профиле."
+                        }
+                        Text(message, Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+                            .background(Mint, RoundedCornerShape(16.dp)).padding(14.dp),
+                            color = Teal, fontSize = 13.sp, lineHeight = 18.sp)
+                    } else {
+                        LazyRow(contentPadding = PaddingValues(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            items(picks, key = { it.id }) { person ->
+                                RecommendedPerson(person, catalog.reasons.getValue(person.id)) { onPerson(person) }
+                            }
+                        }
+                    }
+                }
+            }
+            item(key = "directory") {
+                HorizontalDivider(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), color = Line)
+                PeopleHeading(if (unfiltered) "Все участники" else "Результаты поиска", visible.size)
+            }
+            items(visible, key = { it.id }, contentType = { "person" }) { person ->
                 PersonCard(person, onClick = { onPerson(person) })
             }
-            if (result.isEmpty()) item { EmptyState("Никого не нашли", "Попробуйте изменить запрос или фильтр.", Icons.Default.SearchOff) }
+            if (visible.isEmpty()) item {
+                Text(if (unfiltered) "Пока нет других участников." else "Попробуйте изменить запрос или фильтр.",
+                    Modifier.padding(horizontal = 20.dp), fontSize = 14.sp, color = Muted)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PeopleHeading(label: String, count: Int) {
+    Row(Modifier.padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Text(count.toString(), Modifier.padding(start = 8.dp).background(Mint, CircleShape)
+            .padding(horizontal = 8.dp, vertical = 2.dp), fontSize = 12.sp, color = Teal, fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable
+private fun RecommendedPerson(person: Person, reason: String, onClick: () -> Unit) {
+    Surface(onClick = onClick, modifier = Modifier.width(252.dp), color = Mint, shape = RoundedCornerShape(18.dp)) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(Modifier.background(Color.White, CircleShape).padding(3.dp)) {
+                    UserAvatar(person.avatarBytes, person.initials, 40, remoteId = person.avatarKey)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(person.name, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(person.title, color = Teal, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            Text(reason, color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium,
+                maxLines = 2, overflow = TextOverflow.Ellipsis, lineHeight = 16.sp)
         }
     }
 }
@@ -529,7 +617,7 @@ private fun PersonCard(person: Person, onClick: () -> Unit) {
             .clickable(onClick = onClick).padding(15.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            UserAvatar(person.avatarBytes, person.initials, 48, remoteId = person.id.takeIf { person.hasRemoteAvatar })
+            UserAvatar(person.avatarBytes, person.initials, 48, remoteId = person.avatarKey)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(person.name, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Ink)
@@ -546,7 +634,7 @@ private fun PersonCard(person: Person, onClick: () -> Unit) {
             )
         }
         if (person.tags.isNotEmpty()) {
-            Row(Modifier.padding(top = 11.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 11.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (index in 0 until minOf(3, person.tags.size)) Tag(person.tags[index])
             }
         }
@@ -558,8 +646,8 @@ private fun PersonCard(person: Person, onClick: () -> Unit) {
     Column(Modifier.fillMaxSize().background(Canvas).safeDrawingPadding()) {
         Row(Modifier.fillMaxWidth().background(Color.White).padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Назад", tint = Ink) }; Text("Профиль участника", fontWeight = FontWeight.SemiBold, color = Ink, fontSize = 17.sp) }
         Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Card(shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.fillMaxWidth().padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally) { UserAvatar(person.avatarBytes, person.initials, 82, remoteId = person.id.takeIf { person.hasRemoteAvatar }); Spacer(Modifier.height(14.dp)); Text(person.name, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = Ink); Text(person.title, color = Muted, fontSize = 14.sp); Text(person.org, color = Teal, fontSize = 14.sp, fontWeight = FontWeight.SemiBold); Spacer(Modifier.height(12.dp)); Tag(person.category) } }
-            Card(shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.padding(18.dp)) { Text("О себе", fontWeight = FontWeight.Bold, fontSize = 17.sp, color = Ink); Spacer(Modifier.height(8.dp)); Text(person.about.ifBlank { "Описание не указано" }, color = Color(0xFF53636D), fontSize = 14.sp, lineHeight = 21.sp); if (person.tags.isNotEmpty()) { Spacer(Modifier.height(16.dp)); Text("Интересы", fontWeight = FontWeight.Bold, color = Ink); Row(Modifier.padding(top = 9.dp), horizontalArrangement = Arrangement.spacedBy(7.dp)) { person.tags.forEach { Tag(it) } } } } }
+            Card(shape = RoundedCornerShape(24.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.fillMaxWidth().padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally) { UserAvatar(person.avatarBytes, person.initials, 82, remoteId = person.avatarKey); Spacer(Modifier.height(14.dp)); Text(person.name, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = Ink); Text(person.title, color = Muted, fontSize = 14.sp); Text(person.org, color = Teal, fontSize = 14.sp, fontWeight = FontWeight.SemiBold); Spacer(Modifier.height(12.dp)); Tag(person.category) } }
+            Card(shape = RoundedCornerShape(20.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) { Column(Modifier.padding(18.dp)) { Text("О себе", fontWeight = FontWeight.Bold, fontSize = 17.sp, color = Ink); Spacer(Modifier.height(8.dp)); Text(person.about.ifBlank { "Описание не указано" }, color = Color(0xFF53636D), fontSize = 14.sp, lineHeight = 21.sp); if (person.tags.isNotEmpty()) { Spacer(Modifier.height(16.dp)); Text("Интересы", fontWeight = FontWeight.Bold, color = Ink); Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 9.dp), horizontalArrangement = Arrangement.spacedBy(7.dp)) { person.tags.forEach { Tag(it) } } } } }
             if (meetingParticipantId.matches(person.id)) ParticipantContacts(token, person.id)
             if (onMeet != null || onChat != null) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {

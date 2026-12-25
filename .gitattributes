@@ -1,0 +1,4 @@
+# Preserve the upstream tokenizer bytes and vocabulary (including whitespace tokens).
+/backend/ai/model/** -text whitespace=cr-at-eol
+/backend/ai/model/tokenizer/vocab.txt -diff
+/backend/ai/model/tokenizer/tokenizer.json -diff

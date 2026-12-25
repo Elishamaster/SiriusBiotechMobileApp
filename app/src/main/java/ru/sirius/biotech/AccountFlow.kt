@@ -102,7 +102,6 @@ data class AccountSession(
     val profileComplete: Boolean = false,
     val avatarBytes: ByteArray? = null
 )
-internal data class CodeResponse(val message: String, val debugCode: String?)
 internal class ApiException(val status: Int, message: String) : Exception(message)
 internal data class Program(val byDate: Map<LocalDate, List<ProgramSession>>, val favoriteIds: Set<String>)
 internal data class ProgramSession(
@@ -327,25 +326,25 @@ internal object AccountApi {
         }
     }
 
-    suspend fun register(email: String, password: String): CodeResponse {
-        val result = request("api/v1/auth/register", "POST", JSONObject().put("email", email).put("password", password))
-        return CodeResponse(result.optString("message"), result.optString("debugCode").takeIf(String::isNotBlank))
+    suspend fun register(email: String, password: String): String {
+        val result = request("api/v1/auth/register", "POST", JSONObject().put("email", email).put("password", password), responseTimeout = 30_000)
+        return result.optString("message")
     }
     suspend fun verify(email: String, code: String): AccountSession = sessionFrom(request("api/v1/auth/verify-email", "POST", JSONObject().put("email", email).put("code", code)))
     suspend fun login(email: String, password: String): AccountSession = sessionFrom(request("api/v1/auth/login", "POST", JSONObject().put("email", email).put("password", password)))
-    suspend fun resend(email: String): CodeResponse {
-        val result = request("api/v1/auth/resend-code", "POST", JSONObject().put("email", email))
-        return CodeResponse(result.optString("message"), result.optString("debugCode").takeIf(String::isNotBlank))
+    suspend fun resend(email: String): String {
+        val result = request("api/v1/auth/resend-code", "POST", JSONObject().put("email", email), responseTimeout = 30_000)
+        return result.optString("message")
     }
-    suspend fun requestReset(email: String): CodeResponse {
-        val result = request("api/v1/auth/reset/request", "POST", JSONObject().put("email", email))
-        return CodeResponse(result.optString("message"), result.optString("debugCode").takeIf(String::isNotBlank))
+    suspend fun requestReset(email: String): String {
+        val result = request("api/v1/auth/reset/request", "POST", JSONObject().put("email", email), responseTimeout = 30_000)
+        return result.optString("message")
     }
     suspend fun confirmReset(email: String, code: String, newPassword: String) {
         request("api/v1/auth/reset/confirm", "POST", JSONObject().put("email", email).put("code", code).put("newPassword", newPassword))
     }
     suspend fun participantAvatar(token: String, id: String): ByteArray = withContext(Dispatchers.IO) {
-        val connection = URL("${baseUrl}api/v1/participants/$id/avatar").openConnection() as HttpURLConnection
+        val connection = URL("${baseUrl}api/v1/participants/${id.substringBefore('?')}/avatar").openConnection() as HttpURLConnection
         try {
             connection.connectTimeout = 8_000
             connection.readTimeout = 8_000
@@ -359,13 +358,23 @@ internal object AccountApi {
         }
     }
 
-    suspend fun participants(token: String): List<Person> = withContext(Dispatchers.Default) {
-        val rows = request("api/v1/participants?avatars=lazy", token = token).optJSONArray("participants")
-            ?: return@withContext emptyList()
+    suspend fun participants(token: String, since: String?): ParticipantCatalog? = withContext(Dispatchers.Default) {
+        val cursor = since?.let { "&since=" + Uri.encode(it) }.orEmpty()
+        val response = request("api/v1/participants?avatars=lazy&live=1$cursor", token = token,
+            responseTimeout = if (since == null) 8_000 else 22_000)
+        if (response.optBoolean("unchanged")) return@withContext null
+        val rows = response.getJSONArray("participants")
+        val items = response.optJSONArray("recommendations") ?: JSONArray()
+        val reasons = buildMap {
+            for (index in 0 until items.length()) {
+                val item = items.getJSONObject(index)
+                put(item.getString("candidateId"), item.getString("reason"))
+            }
+        }
         val colors = listOf(Color(0xFFDDEEE8), Color(0xFFE8E4F5), Color(0xFFF7E8D5), Color(0xFFDCE9F5))
         val whitespace = Regex("\\s+")
         val participantId = Regex("[a-f0-9]{32}")
-        (0 until rows.length()).mapNotNull { index ->
+        val people = (0 until rows.length()).mapNotNull { index ->
             val row = rows.optJSONObject(index) ?: return@mapNotNull null
             val name = row.optString("fullName").trim()
             if (name.isBlank()) return@mapNotNull null
@@ -376,8 +385,11 @@ internal object AccountApi {
             val id = row.optString("id").ifBlank { "row-$index" }
             Person(name, row.optString("positionStatus"), row.optString("organization"), row.optString("category"), initials,
                 colors[index % colors.size], interests, row.optString("about"), avatar, id,
-                hasRemoteAvatar = row.optBoolean("hasAvatar") && participantId.matches(id))
+                hasRemoteAvatar = row.optBoolean("hasAvatar") && participantId.matches(id),
+                avatarVersion = row.optString("updatedAt"))
         }
+        ParticipantCatalog(people, response.optString("revision"), response.optInt("total", people.size + 1),
+            reasons, response.optString("model"))
     }
     suspend fun news(token: String, forceRefresh: Boolean = false): List<Post> = withContext(Dispatchers.Default) {
         val suffix = if (forceRefresh) "?refresh=1" else ""
@@ -602,7 +614,6 @@ fun AccountRoot() {
     var code by remember { mutableStateOf("") }
     var newPassword by remember { mutableStateOf("") }
     var newPasswordVisible by remember { mutableStateOf(false) }
-    var debugCode by remember { mutableStateOf<String?>(null) }
     var info by remember { mutableStateOf<String?>(null) }
     var connectionMessage by remember { mutableStateOf(initialError) }
     var connectionAvailable by remember { mutableStateOf(false) }
@@ -675,9 +686,9 @@ fun AccountRoot() {
                 }
             }
             if (codeMode) {
+                Text("Если письма нет во входящих, проверьте папку «Спам».", Modifier.padding(bottom = 10.dp), color = Muted, fontSize = 12.sp)
                 OutlinedTextField(code, { code = it.take(6) }, Modifier.fillMaxWidth(), label = { Text("Код из письма") }, leadingIcon = { Icon(Icons.Default.MailOutline, null) }, singleLine = true, shape = RoundedCornerShape(14.dp), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
                 if (mode == "reset-confirm") { Spacer(Modifier.height(10.dp)); OutlinedTextField(newPassword, { newPassword = it }, Modifier.fillMaxWidth(), label = { Text("Новый пароль · от 12 символов") }, leadingIcon = { Icon(Icons.Default.Lock, null) }, trailingIcon = { IconButton(onClick = { newPasswordVisible = !newPasswordVisible }) { Icon(if (newPasswordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility, if (newPasswordVisible) "Скрыть пароль" else "Показать пароль") } }, singleLine = true, shape = RoundedCornerShape(14.dp), visualTransformation = if (newPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)) }
-                if (debugCode != null) Surface(Modifier.fillMaxWidth().padding(top = 10.dp), shape = RoundedCornerShape(12.dp), color = Mint) { Text("Локальный код для тестирования: $debugCode", Modifier.padding(12.dp), color = Teal, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
             }
             if (info != null) Text(info!!, Modifier.fillMaxWidth().padding(top = 10.dp), color = Color(0xFFB2473E), fontSize = 12.sp)
             connectionMessage?.let { message ->
@@ -689,10 +700,10 @@ fun AccountRoot() {
                 when (mode) {
                     "register" -> {
                         if (password.length < 12) { info = "Пароль должен содержать не менее 12 символов." }
-                        else perform { val result = AccountApi.register(email.trim(), password); debugCode = result.debugCode; code = ""; info = result.message; mode = "verify" }
+                        else perform { val result = AccountApi.register(email.trim(), password); code = ""; info = result; mode = "verify" }
                     }
                     "verify" -> perform { val result = AccountApi.verify(email.trim(), code); SessionStore.save(context, result); onAuthenticated(result) }
-                    "reset-email" -> perform { val result = AccountApi.requestReset(email.trim()); debugCode = result.debugCode; info = result.message; code = ""; mode = "reset-confirm" }
+                    "reset-email" -> perform { val result = AccountApi.requestReset(email.trim()); info = result; code = ""; mode = "reset-confirm" }
                     "reset-confirm" -> if (newPassword.length < 12) info = "Новый пароль должен содержать не менее 12 символов." else perform { AccountApi.confirmReset(email.trim(), code, newPassword); info = "Пароль изменён. Теперь войдите с новым паролем."; password = ""; mode = "login" }
                     else -> perform { val result = AccountApi.login(email.trim(), password); SessionStore.save(context, result); onAuthenticated(result) }
                 }
@@ -700,13 +711,18 @@ fun AccountRoot() {
                 if (busy) CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
                 else Text(when (mode) { "register" -> "Отправить код подтверждения"; "verify" -> "Подтвердить почту"; "reset-email" -> "Отправить код"; "reset-confirm" -> "Сохранить новый пароль"; else -> "Войти" }, fontWeight = FontWeight.SemiBold)
             }
-            if (mode == "verify") TextButton(onClick = { perform { val result = AccountApi.resend(email.trim()); debugCode = result.debugCode; info = result.message } }, enabled = !requestInProgress) { Text("Отправить код повторно") }
+            if (codeMode) TextButton(onClick = {
+                perform {
+                    info = if (mode == "verify") AccountApi.resend(email.trim()) else AccountApi.requestReset(email.trim())
+                    code = ""
+                }
+            }, enabled = !requestInProgress) { Text("Отправить код повторно") }
             if (mode == "login") TextButton(onClick = { mode = "reset-email"; info = null }) { Text("Забыли пароль?") }
             if (mode == "login" || mode == "register") {
                 HorizontalDivider(Modifier.padding(vertical = 12.dp), color = Line)
                 TextButton(onClick = { mode = if (mode == "login") "register" else "login"; info = null }) { Text(if (mode == "login") "Создать аккаунт" else "Уже есть аккаунт? Войти") }
             }
-            if (mode == "verify" || mode == "reset-email" || mode == "reset-confirm") TextButton(onClick = { mode = "login"; debugCode = null; info = null }) { Text("Назад ко входу") }
+            if (mode == "verify" || mode == "reset-email" || mode == "reset-confirm") TextButton(onClick = { mode = "login"; info = null }) { Text("Назад ко входу") }
             Text("Продолжая, вы используете тестовый аккаунт саммита. Регистрация в локальном режиме может быть открыта для любого адреса.", Modifier.fillMaxWidth().padding(top = 14.dp), color = Muted, textAlign = TextAlign.Center, fontSize = 10.sp, lineHeight = 15.sp)
         }
         PullToRefreshDefaults.Indicator(

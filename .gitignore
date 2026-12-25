@@ -46,3 +46,11 @@ node_modules/
 *.u16
 *.apk
 *.aab
+
+# Server-local credentials, Python environment and model checkpoint
+*.dpapi
+.venv/
+*.safetensors
+*.pt
+*.pth
+*.log

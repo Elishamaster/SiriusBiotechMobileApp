@@ -10,7 +10,16 @@ private val searchSeparators = Regex("[^\\p{L}\\p{N}]+")
 internal fun normalizeSearchText(value: String) =
     value.lowercase().replace('ё', 'е').replace(searchSeparators, " ").trim()
 
-internal class ParticipantCatalog(val people: List<Person>) {
+internal class ParticipantCatalog(
+    val people: List<Person>,
+    val revision: String = "",
+    val total: Int = people.size + 1,
+    val reasons: Map<String, String> = emptyMap(),
+    val model: String = "",
+) {
+    private val byId = people.associateBy { it.id }
+    val recommended = reasons.keys.mapNotNull(byId::get)
+    fun person(id: String) = byId[id]
     val chatPeers = people.mapNotNull(ChatPeer::fromPerson)
     val categories = options(people.map { it.category })
     val organizations = options(people.map { it.org })

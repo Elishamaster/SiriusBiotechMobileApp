@@ -5,7 +5,6 @@ $env:NODE_ENV = 'development'
 if (-not $env:HOST) { $env:HOST = '0.0.0.0' }
 if (-not $env:PORT) { $env:PORT = '8080' }
 $env:ALLOW_ANY_EMAIL = 'true'
-$env:EXPOSE_DEV_CODES = 'true'
 
 $nodeCommand = Get-Command node -CommandType Application -ErrorAction SilentlyContinue
 if ($nodeCommand) {
@@ -21,11 +20,14 @@ if ($nodeCommand) {
 
 $previousPanelUrl = $env:SIRIUS_CONTENT_BASE_URL
 $previousPanelCode = $env:SIRIUS_CONTENT_ADMIN_CODE
-$hasPanelUrl = -not [string]::IsNullOrWhiteSpace($previousPanelUrl)
-$hasPanelCode = -not [string]::IsNullOrWhiteSpace($previousPanelCode)
 try {
+    if (-not $ConnectContentPanel) {
+        & "$PSScriptRoot\content-panel.ps1"
+    }
+    $hasPanelUrl = -not [string]::IsNullOrWhiteSpace($env:SIRIUS_CONTENT_BASE_URL)
+    $hasPanelCode = -not [string]::IsNullOrWhiteSpace($env:SIRIUS_CONTENT_ADMIN_CODE)
     if ($ConnectContentPanel -or ($hasPanelUrl -and $hasPanelCode)) {
-        $panelUrl = $previousPanelUrl
+        $panelUrl = $env:SIRIUS_CONTENT_BASE_URL
         if (-not $hasPanelUrl) {
             $panelUrl = Read-Host 'Organizer panel base URL (HTTPS)'
         }
@@ -56,7 +58,7 @@ try {
         $env:SIRIUS_CONTENT_ADMIN_CODE = $null
     }
 
-    & $nodeExecutable --watch "$PSScriptRoot\server.mjs"
+    & $nodeExecutable "--env-file-if-exists=$PSScriptRoot\.env" --watch "$PSScriptRoot\server.mjs"
 } finally {
     $env:SIRIUS_CONTENT_BASE_URL = $previousPanelUrl
     $env:SIRIUS_CONTENT_ADMIN_CODE = $previousPanelCode
